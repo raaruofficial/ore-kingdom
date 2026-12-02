@@ -80,7 +80,9 @@ fun ThreadScreen(
     var replyProgress by remember { mutableStateOf<String?>(null) }
     var replyAsset by remember { mutableStateOf<AssetSpec>(Assets.SKR) }
 
-    LaunchedEffect(threadId) { vm.loadThread(threadId) }
+    // B-6: the sender rides along so a member-gated thread can make
+    // its getThread-bound proof and retry the read once, signed.
+    LaunchedEffect(threadId) { vm.loadThread(threadId, sender) }
 
     Scaffold(topBar = { OreTopBar("Thread", navController, showBack = true) }) { padding ->
         Column(

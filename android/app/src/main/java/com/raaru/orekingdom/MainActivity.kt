@@ -112,8 +112,8 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         composable("signin") { SignInScreen(navController, vm, walletSender) }
-                        composable("inbox") { InboxScreen(navController, vm) }
-                        composable("catchup") { CatchUpScreen(navController, vm) }
+                        composable("inbox") { InboxScreen(navController, vm, walletSender) }
+                        composable("catchup") { CatchUpScreen(navController, vm, walletSender) }
                         composable("join") { JoinScreen(navController, vm, walletSender) }
                         composable("prestige") { PrestigeScreen(navController, vm, walletSender) }
                         composable("pinbuy") { PinBuyScreen(navController, vm, walletSender) }

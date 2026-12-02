@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.solana.mobilewalletadapter.clientlib.ActivityResultSender
 import com.raaru.orekingdom.data.InboxPayload
 import com.raaru.orekingdom.data.NotificationItem
 import com.raaru.orekingdom.data.shortDate
@@ -58,7 +59,7 @@ import com.raaru.orekingdom.ui.theme.tnum
  * river: this list is the whole of what the host holds for them.
  */
 @Composable
-fun InboxScreen(navController: NavController, vm: ForumViewModel) {
+fun InboxScreen(navController: NavController, vm: ForumViewModel, sender: ActivityResultSender) {
     val inboxState by vm.inboxState.collectAsState()
     val member by vm.member.collectAsState()
 
@@ -67,7 +68,7 @@ fun InboxScreen(navController: NavController, vm: ForumViewModel) {
     Scaffold(
         topBar = {
             OreTopBar("Inbox", navController, showBack = true) {
-                TextButton(onClick = { vm.markAllNotificationsRead() }) {
+                TextButton(onClick = { vm.markAllNotificationsRead(sender) }) {
                     Text("Mark all read")
                 }
             }
@@ -114,7 +115,7 @@ fun InboxScreen(navController: NavController, vm: ForumViewModel) {
                         LazyColumn(modifier = Modifier.fillMaxSize()) {
                             items(payload.items, key = { it.id }) { item ->
                                 InboxRow(item) {
-                                    vm.markNotificationRead(item)
+                                    vm.markNotificationRead(sender, item)
                                     item.threadId?.let {
                                         navController.navigate("thread/$it")
                                     }
