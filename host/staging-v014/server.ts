@@ -2391,6 +2391,22 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
       return { status: 200, payload: { error: e?.message ?? "Sign-in proof required." } };
     }
   }
+  // B-6 (sign-in itself): authenticateSiws is dispatched to the
+  // bundle, whose verifySignIn checks the signature but not the
+  // B-6 shape — so the wrapper pre-verifies the proof here, bound
+  // to "authenticateSiws", before dispatch. Without this, the
+  // sign-in proof would stay replayable across time even though
+  // every action it unlocks is now action-bound. The proof is NOT
+  // stripped and args.wallet is NOT overwritten: the bundle parses
+  // the proof itself and checks the parsed address against
+  // args.wallet on its own terms.
+  if (action === "authenticateSiws") {
+    try {
+      requireSiwsIdentity({ siwsIdentity: args }, action);
+    } catch (e: any) {
+      return { status: 200, payload: { error: e?.message ?? "Sign-in proof required." } };
+    }
+  }
   if (action === "createPostSession") {
     try { return { status: 200, payload: { data: await createPostSession(args) } }; }
     catch (e: any) { return { status: 200, payload: { error: e?.message ?? "createPostSession failed" } }; }

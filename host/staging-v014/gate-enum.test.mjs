@@ -24,7 +24,14 @@ const dbPath = join(tmp, "app.db");
 copyFileSync(join(HERE, "custody-app.db"), dbPath);
 
 const EXPECTED = {
-  "authenticateSiws": "DISPATCHED",
+  // B-6 (2026-12-02): authenticateSiws changed DISPATCHED ->
+  // SIWS_REQUIRED deliberately — the wrapper now pre-verifies the
+  // sign-in proof (expiry + fresh issuedAt + Request ID naming the
+  // action) before bundle dispatch, so an empty-args probe refuses
+  // at the proof gate. Deliberate contract change, recorded here
+  // per the B-5 precedent; the enum test exists to catch SILENT
+  // drift, not to forbid documented ones.
+  "authenticateSiws": "SIWS_REQUIRED",
   "cancelSubscription": "REFUSED_NO_SUBSCRIPTION",
   "claimFoundingSpot": "SIWS_REQUIRED",
   "completeCheckout": "REFUSED_PAYMENTS",
