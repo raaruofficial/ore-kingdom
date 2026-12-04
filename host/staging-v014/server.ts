@@ -1,31 +1,45 @@
-// Ore Kingdom — production host service (Phase 2 hardened build, 2026-10-28).
+// Ore Kingdom — production host service (Phase 2 hardened build, 2026-10-28;
+// Phase 3 rebuild, 2026-12-03).
 //
-// Hosts GENGAR's compiled forum actions (actions.bundle.js, byte-identical
-// to the custody server bundle, sha256 a0ac2fcd…) behind the wire contract
-// the client speaks:
+// Hosts the compiled forum actions behind the wire contract the client
+// speaks:
 //   POST /actions {action, args, actionCallId} -> {data: ...} | {error: ...}
 // and serves the transformed client statically at the same origin.
-// State lives in a local SQLite file (data/app.db, seeded from the pristine
-// custody DB by seed-production.sh — never the staged working copy).
+// State lives in a local SQLite file (data/app.db).
+//
+// BUNDLE (Phase 3, destroy list M-1/M-2): the compiled bundle that used
+// to sit beside this file was a build of a DIFFERENT product ("The
+// Claim") with SIMULATION_MODE compiled ON and a literal "DEMO-OWNER"
+// admin branch. It is quarantined (quarantine/README.md) and this
+// wrapper no longer imports it: a bundle is loaded ONLY from the
+// explicit OK_BUNDLE_PATH environment variable, and the wrapper
+// refuses to boot without one — fail closed. The only bundle that may
+// be loaded by a payments-enabled host is a fresh SIM-off rebuild
+// carrying the ratified price model of record (2026-11-27).
 //
 // Variant S enforcement lives HERE, as an ALLOW-LIST (the Phase 0 surface
 // table governs): any action not listed ALLOW never executes.
-//   - the 8 checkout actions + simulateBillingEvent refuse with the
-//     payments-disabled string (dormant by decision — PLAN_VISIONARY
-//     Ruling 2/3; the builder price constants carry no authority);
-//   - operator actions refuse (no operator console in S; the bundle's
-//     placeholder-string admin fallback is unreachable — census 21);
-//   - cancelSubscription refuses (no paid subscription exists in S);
-//   - any call carrying a "DEMO-" wallet string refuses;
+//   - the checkout actions + simulateBillingEvent refuse with the
+//     payments-disabled string (the flat pin checkout was RETIRED in
+//     Phase 3 — pins are auctioned, wrapper-native, below);
+//   - operator actions refuse by name (getOwnerOverview, getOwnerStats,
+//     updateOwnerSettings — the DEMO-OWNER branch is dead at this layer
+//     too: any call carrying a "DEMO-" wallet string refuses);
+//   - cancelSubscription refuses (passes never auto-renew; there is
+//     nothing to cancel);
 //   - the public moderation feed returns aggregated + identity-stripped.
-// Badge mirror (PLAN delta D-1): polls and the Motherlode key on a Founder
-// *membership* row (requireFounder), not on the founding badge. For each
-// badge holder the host upserts a founder membership row carrying the
-// sentinel checkout_id "badge-cohort:<memberId>" — a free cohort grant,
-// not a payment (no checkout ever runs). Sweeps run at boot, after every
-// successful claim, and every 60 s.
-// Throttles: per-IP token bucket on the two scarce/write-heavy actions
-// (registerProspector, claimFoundingSpot).
+// Phase 3 economy (price model of record 2026-11-27): the 5,000 SKR
+// join gate and the $3.50 thread fee are ABOLISHED. Membership is a
+// time-boxed PASS (wrapper-native pass sessions: Member $7/wk / $20/mo,
+// Operator $49/wk / $99/mo; Syndicate $299/mo exists as a closed shell —
+// its contents are the owner's to rule, so its checkout refuses).
+// Posting is pass-gated and unpriced; a lapsed pass is read-only; there
+// is NO grace period and NO auto-renew. The Founding Member mark is
+// cosmetic only — stamped on the first 1,000 members to complete a
+// pass or Prestige purchase — and confers no tier, no exemption, and
+// no lounge: the Phase 2 badge→founder-tier mirror is deleted.
+// Throttles: per-IP token bucket on the scarce/write-heavy action
+// (registerProspector).
 //
 // Config points (environment): OK_PORT (default 8377), OK_DB_PATH,
 // OK_CLIENT_DIR. See RUNBOOK.md.
@@ -34,26 +48,47 @@
 // a copy of the production wrapper carrying the wrapper-side money
 // surfaces from V014_BUILD_PACKAGE.md Part 1 + amendments A1–A11.
 // NOT deployed; production remains host/deploy/.
-//   - The tip/pin CREATE actions are un-refused here; both COMPLETE
-//     actions are RE-REFUSED (B1/K4) by THIS wrapper gate. Since the
-//     SIM-off bundle build (2026-11-02, bundle-src/ —
-//     SIMOFF_BUNDLE_REPORT.md) the bundle itself verifies REAL
-//     finalized transfers in both completions and accepts no
-//     simulation signature, so the refusal is now purely the deploy
-//     gate B1 always was: completions go live when a deployment
-//     un-refuses them, not when the bundle learns how. The wrapper's
-//     pre-verifications remain in place in front of the bundle's as
-//     defense in depth. (The battery's lab phases set
-//     OK_LAB_UNREFUSE_COMPLETES=1 to prove that machinery; it
-//     defaults off and is never a deploy setting.)
+//   - Phase 3 delta (2026-12-03): the tip CREATE action stays
+//     un-refused; its COMPLETE stays RE-REFUSED (B1/K4) by THIS
+//     wrapper gate. The flat pin checkout actions are RETIRED (they
+//     refuse with the payments-disabled string) — pins are auctioned
+//     wrapper-side. Pass sessions (Phase 3) are wrapper-native and
+//     complete in-wrapper: their completions verify REAL finalized
+//     transfers here and are governed by the same money-rail posture
+//     as every other surface — production keeps refusing payment
+//     actions until the flip gate (FLIP_GATES.md) is satisfied.
+//     (The battery's lab phases set OK_LAB_UNREFUSE_COMPLETES=1 to
+//     prove the bundle-completion machinery; it defaults off and is
+//     never a deploy setting.)
 //   - Every gated action requires a verified SIWS proof (B2/K3):
 //     the acting wallet is derived from the proof and args.wallet is
-//     overwritten with it before anything else runs.
+//     overwritten with it before anything else runs. Phase 3 hardened
+//     the proof shape (destroy list m-1/m-2): the SIWS domain is
+//     pinned, a nonce is mandatory, and proofs for one-shot value
+//     actions are consumed on first use.
 
-import { Actions } from "./actions.bundle.js";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { createPublicKey, verify as ed25519Verify } from "node:crypto";
+
+// Bundle loading (Phase 3, destroy list M-1): the bundle is NEVER
+// imported from a fixed sibling path again — the file that used to sit
+// beside this wrapper was a wrong-product build and is quarantined
+// (quarantine/README.md). A host points OK_BUNDLE_PATH at the bundle
+// it means to serve; absent or unreadable means NO BOOT (fail closed),
+// never a silent fallback.
+const BUNDLE_PATH = process.env.OK_BUNDLE_PATH ?? "";
+if (!BUNDLE_PATH) {
+  throw new Error(
+    "OK_BUNDLE_PATH is not set — refusing to boot without an explicit bundle. " +
+    "See quarantine/README.md: only a SIM-off rebuild carrying the ratified price model may be served.",
+  );
+}
+const { Actions } = await import(
+  BUNDLE_PATH.startsWith("/") ? BUNDLE_PATH : new URL(BUNDLE_PATH, import.meta.url).href
+).catch((e: any) => {
+  throw new Error(`OK_BUNDLE_PATH (${BUNDLE_PATH}) could not be loaded: ${e?.message ?? e}`);
+});
 
 const PORT = Number(process.env.OK_PORT ?? 8377);
 const DB_PATH = process.env.OK_DB_PATH ?? new URL("./data/app.db", import.meta.url).pathname;
@@ -64,12 +99,11 @@ const CLIENT_DIR = process.env.OK_CLIENT_DIR ??
 // Prices of record are USD; token amounts derive by quote at session
 // creation and are never config. Every destination is read from the
 // forum_settings row at runtime — the wrapper hardcodes no treasury.
-// The ruled thread price is $3.50 (post-fee amendment, 2026-11-02) —
-// that is the code default. The env override still wins; the battery's
-// pre-flip fixture phases pin the legacy 25¢ shape by env (the
-// OK_PAID_PIN_CAP fixture precedent), and Phase I proves this default.
-const POST_PRICE_THREAD_CENTS = Number(process.env.OK_POST_PRICE_USD_CENTS_THREAD ?? 350);
-const POST_PRICE_REPLY_CENTS = Number(process.env.OK_POST_PRICE_USD_CENTS_REPLY ?? 25); // RETIRED (split amendment, 2026-11-02): replies are free for members and no reply session is ever priced; the env name is kept only so old configs still parse.
+// PHASE 3 (2026-12-03): posting is UNPRICED. The $3.50 thread fee is
+// abolished (price model of record 2026-11-27: posting is included
+// with an active pass; destroy list M-4). No post-price constants
+// exist anymore; posting is gated on an active pass instead
+// (postGatePreDispatch below), and createPostSession refuses.
 const TIP_MIN_CENTS = Number(process.env.OK_TIP_MIN_USD_CENTS ?? 500);
 // The ruled per-tip cutoff (packet tip-safety amendment, 2026-11-02;
 // $500 is the standing proposal, the figure is the owner's to set).
@@ -83,9 +117,43 @@ const TIP_FEE_CENTS = Number(process.env.OK_TIP_FEE_USD_CENTS ?? 100);
 const PAID_PIN_CAP = Number(process.env.OK_PAID_PIN_CAP ?? 2);
 // Late-2026-11-02 checkout surfaces: fixed SKR prices are config values
 // in whole tokens; base units derive only by the mint's 6 decimals.
-const JOIN_PRICE_SKR = Number(process.env.OK_JOIN_PRICE_SKR ?? 5000);
+// PHASE 3 (2026-12-03, destroy list M-5): the 5,000 SKR JOIN GATE IS
+// ABOLISHED. Membership is a time-boxed PASS (price model of record
+// 2026-11-27): Member $7/week or $20/month; Operator $49/week or
+// $99/month (includes the ORE PUMP module days, ATM, and NIGHTSHIFT
+// intel — entitlements carried on the pass status read); Syndicate
+// $299/month exists as a CLOSED SHELL — its contents are the owner's
+// to rule, so `open: false` and its checkout refuses until ruled.
 // No membership cap: the cap was lifted by the price model of record
 // 2026-11-27 (unified list) — membership is unlimited.
+type PassProduct = { tier: string; usdCents: number; days: number; open: boolean };
+const PASS_PRODUCTS: Record<string, PassProduct> = {
+  MEMBER_WEEK: { tier: "member", usdCents: Number(process.env.OK_PASS_MEMBER_WEEK_USD_CENTS ?? 700), days: 7, open: true },
+  MEMBER_MONTH: { tier: "member", usdCents: Number(process.env.OK_PASS_MEMBER_MONTH_USD_CENTS ?? 2000), days: 30, open: true },
+  OPERATOR_WEEK: { tier: "operator", usdCents: Number(process.env.OK_PASS_OPERATOR_WEEK_USD_CENTS ?? 4900), days: 7, open: true },
+  OPERATOR_MONTH: { tier: "operator", usdCents: Number(process.env.OK_PASS_OPERATOR_MONTH_USD_CENTS ?? 9900), days: 30, open: true },
+  SYNDICATE_MONTH: { tier: "syndicate", usdCents: Number(process.env.OK_PASS_SYNDICATE_MONTH_USD_CENTS ?? 29900), days: 30, open: false },
+};
+// Tier rank: a renewal never demotes a member below the tier their
+// remaining paid time already bought.
+const TIER_RANK: Record<string, number> = { member: 1, operator: 2, syndicate: 3 };
+// The Founding Member mark (price model of record 2026-11-27): the
+// first 1,000 members to complete a pass or Prestige purchase carry a
+// COSMETIC numbered mark. It confers no tier, no exemption, and no
+// lounge — the free-claim path and the badge→tier mirror are deleted.
+const FOUNDING_MARK_CAP = 1000;
+// ORE discount (price model of record 2026-11-27): paying in ORE is
+// 30% off the USD price of record, applied at quote time.
+const ORE_DISCOUNT_NUM = 70; // pay 70% — integer math, never floats
+function usdCentsForAsset(usdCents: number, asset: string): number {
+  if (asset !== "ORE") return usdCents;
+  return Math.floor((usdCents * ORE_DISCOUNT_NUM + 99) / 100); // ceil to the cent
+}
+// Pin auction (ruled 2026-12-03): 2 slots × 12h windows, $50 floor.
+// Bids are wrapper-native (placePinBid); settlement mechanics beyond
+// this shape are the owner's to rule — awards collect NO payment and
+// never write a pin until settlement ships (see pin section below).
+const PIN_AUCTION_FLOOR_CENTS = Number(process.env.OK_PIN_AUCTION_FLOOR_CENTS ?? 5000);
 const PRESTIGE_PRICE_SKR = Number(process.env.OK_PRESTIGE_PRICE_SKR ?? 10000);
 const PRESTIGE_CAP = Number(process.env.OK_PRESTIGE_CAP ?? 100);
 const COMMERCIAL_PRICE_CENTS = Number(process.env.OK_COMMERCIAL_PRICE_CENTS ?? 2500);
@@ -94,7 +162,6 @@ const COMMERCIAL_PRICE_CENTS = Number(process.env.OK_COMMERCIAL_PRICE_CENTS ?? 2
 // the category per call so a renamed/absent board fails safe (no slug
 // match = no VIP surface, nothing gated, nothing leaked).
 const VIP_BOARD_SLUG = process.env.OK_VIP_BOARD_SLUG ?? "vip";
-const FOUNDER_AUDIENCE_MODE = process.env.OK_POST_GATE_FOUNDER_AUDIENCE ?? "exempt"; // "exempt" (ruled 2026-11-02) | "gated"
 const RPC_URL = process.env.OK_RPC_URL ?? "";
 const PRICE_URL = process.env.OK_PRICE_URL ?? "";
 // A1: the quote source must carry a fresh timestamp (<= 60 s) and land
@@ -129,12 +196,19 @@ const db = drizzle(sqlite);
 const ctx: any = { db: () => db, invalidateQueries: () => {} };
 
 // --- Variant S allow-list (surface table, plan-2026-10-28) ------------------
+// Phase 3 (2026-12-03): claimFoundingSpot, voteFounderPoll, and
+// listMotherlode are REMOVED (destroy list M-3): the free founding
+// claim minted a lifetime founder tier through the mirror below, which
+// the price model of record does not contain — the Founding Member
+// mark is cosmetic and is stamped wrapper-side on completed pass /
+// Prestige purchases. The removed names fall to the allow-list
+// refusal like any unknown action.
 const ALLOW_ACTIONS = new Set([
-  "authenticateSiws", "claimFoundingSpot", "createReply", "createThread",
+  "authenticateSiws", "createReply", "createThread",
   "getPublicConfig", "getSubscriptionStatus", "getThread", "listForum",
-  "listModerationFeed", "listMotherlode", "listNotifications",
+  "listModerationFeed", "listNotifications",
   "markNotificationsRead", "registerProspector", "reportContent",
-  "toggleLike", "voteFounderPoll", "voteRestore",
+  "toggleLike", "voteRestore",
 ]);
 const PAYMENT_ACTIONS = new Set([
   "createFoundingBadgeCheckout", "completeFoundingBadgeCheckout",
@@ -143,29 +217,39 @@ const PAYMENT_ACTIONS = new Set([
   "createPaidPinCheckout", "completePaidPinCheckout",
   "simulateBillingEvent",
 ]);
-// v0.1.4 staging: the tip and pin CREATE actions are un-refused (packet
-// §7 item 3, scoped to the surfaces V014_BUILD_PACKAGE.md Part 1 builds).
-// BOTH COMPLETE actions stay refused (B1) until the bundle ships SIM-off
-// with real verification. The remaining payment actions still refuse —
-// their live completion is bundle-resident (Route B clock).
+// v0.1.4 staging: the tip CREATE action is un-refused (packet §7
+// item 3, scoped to the surfaces V014_BUILD_PACKAGE.md Part 1 builds).
+// Its COMPLETE stays refused (B1). Phase 3 (2026-12-03): the flat pin
+// checkout is RETIRED — createPaidPinCheckout / completePaidPinCheckout
+// are no longer un-refused in any mode and refuse with the
+// payments-disabled string; pins are auctioned wrapper-side instead.
 const V014_PAYMENT_ACTIONS = new Set([
-  "createTipCheckout", "createPaidPinCheckout",
-  ...(LAB_UNREFUSE_COMPLETES ? ["completeTipCheckout", "completePaidPinCheckout"] : []),
+  "createTipCheckout",
+  ...(LAB_UNREFUSE_COMPLETES ? ["completeTipCheckout"] : []),
 ]);
-const OPERATOR_ACTIONS = new Set(["getOwnerOverview", "updateOwnerSettings"]);
+// getOwnerStats joins the operator set (Phase 3, destroy list M-2):
+// the quarantined bundle accepted the literal wallet "DEMO-OWNER" as
+// admin for it in simulation mode. It refuses by name here, and any
+// "DEMO-" wallet string refuses earlier still — the path is dead at
+// every wrapper layer.
+const OPERATOR_ACTIONS = new Set(["getOwnerOverview", "getOwnerStats", "updateOwnerSettings"]);
 // B2: actions that move money or gated content. Each requires a verified
 // SIWS proof (args.siwsIdentity, the bundle's authenticateSiws field
 // shape); the acting wallet is derived from the proof, never trusted
 // from args.wallet.
+// Phase 3 (2026-12-03): the join sessions are replaced by pass
+// sessions (createPassSession / completePassSession / getPassSession);
+// the retired pin checkouts leave the gated set entirely (they refuse
+// as payment actions before any proof is demanded).
 const GATED_ACTIONS = new Set([
   "createPostSession", "getPostSession", "payOutstandingTipFee",
-  "createJoinSession", "completeJoinSession", "getJoinSession",
+  "createPassSession", "completePassSession", "getPassSession",
   "createPrestigeSession", "completePrestigeSession", "getPrestigeSession",
   "createCommercialSession", "getCommercialSession",
   "getCatchUp", "advanceCatchUp",
   "createThread", "createReply",
   "createTipCheckout", "completeTipCheckout",
-  "createPaidPinCheckout", "completePaidPinCheckout",
+  "placePinBid",
 ]);
 // B-5 (Phase 3 audit): the SIWS identity overwrite is not only for
 // gated actions. These bundle write actions carry a caller-asserted
@@ -174,8 +258,8 @@ const GATED_ACTIONS = new Set([
 // verified proof is required and the acting wallet is derived from
 // it, never trusted from args.
 const SIWS_OVERWRITE_ACTIONS = new Set([
-  "voteFounderPoll", "voteRestore", "toggleLike", "reportContent",
-  "markNotificationsRead", "claimFoundingSpot",
+  "voteRestore", "toggleLike", "reportContent",
+  "markNotificationsRead",
 ]);
 // Bundle actions whose dispatch goes through the bundle's own request
 // schema (B11) — the parsed output (defaults applied, unknown keys
@@ -183,7 +267,6 @@ const SIWS_OVERWRITE_ACTIONS = new Set([
 const SCHEMA_PARSED_ACTIONS = new Set([
   "createThread", "createReply",
   "createTipCheckout", "completeTipCheckout",
-  "createPaidPinCheckout", "completePaidPinCheckout",
 ]);
 
 function carriesDemoWallet(value: unknown): boolean {
@@ -337,6 +420,39 @@ function verifyEd25519(message: Uint8Array, signature: Uint8Array, publicKeyRaw:
 }
 const SIWS_FRESHNESS_MS = 5 * 60_000; // B-6: issuedAt freshness window
 const SIWS_CLOCK_SKEW_MS = 60_000;    // tolerated issuer clock lead
+// Phase 3 hardening (destroy list m-1/m-2, 2026-12-03):
+//   m-1 — the SIWS DOMAIN is pinned. The parser read the domain and
+//   never compared it, so a proof minted for any other service naming
+//   this host's statement shape would have verified here. The expected
+//   domain is config (OK_SIWS_DOMAIN) with the production host as the
+//   default; a proof for any other domain refuses, fail closed.
+//   m-2 — a NONCE is mandatory on every proof, and a proof presented
+//   for a one-shot value action is CONSUMED on first verified use: the
+//   same proof bytes can never authorise a second session creation,
+//   completion, or bid inside the freshness window. Consumption is
+//   scoped to the value set below on purpose — read proofs are the
+//   client's cached working set (B-6 design) and content writes
+//   (createThread/createReply) are not distinguishable from the
+//   legitimate cached-proof client by proof alone; they are bounded
+//   by the pass gate, the domain pin, the nonce, and the 5-minute
+//   freshness window instead.
+const SIWS_EXPECTED_DOMAIN = process.env.OK_SIWS_DOMAIN ?? "orekingdom.137-184-143-128.sslip.io";
+const CONSUMED_PROOF_ACTIONS = new Set([
+  "authenticateSiws",
+  "createPassSession", "completePassSession",
+  "createPrestigeSession", "completePrestigeSession",
+  "createCommercialSession",
+  "createTipCheckout", "completeTipCheckout", "payOutstandingTipFee",
+  "placePinBid",
+]);
+const usedProofs = new Map<string, number>(); // signatureBase64 -> expiry ms
+function consumeProof(signatureBase64: string, expiresMs: number): boolean {
+  const now = Date.now();
+  for (const [k, exp] of usedProofs) if (exp <= now) usedProofs.delete(k);
+  if (usedProofs.has(signatureBase64)) return false;
+  usedProofs.set(signatureBase64, expiresMs);
+  return true;
+}
 // Returns the verified acting wallet. Throws a named refusal otherwise.
 // `action`, when given, is the action the proof must be bound to (B-6).
 function requireSiwsIdentity(args: any, action?: string): string {
@@ -354,6 +470,10 @@ function requireSiwsIdentity(args: any, action?: string): string {
   } catch { throw new Error("Sign-in proof could not be read. Nothing was done."); }
   const parsed = parseSiwsMessageText(new TextDecoder().decode(signedMessage));
   if (!parsed) throw new Error("Sign-in proof could not be verified. Nothing was done.");
+  if (parsed.domain !== SIWS_EXPECTED_DOMAIN)
+    throw new Error("This sign-in proof was made for a different service. Nothing was done.");
+  if (!parsed.nonce)
+    throw new Error("This sign-in proof carries no nonce. Sign in again. Nothing was done.");
   const address = base58Encode(publicKey);
   if (parsed.address !== address)
     throw new Error("The signed wallet identity did not match the proof key. Nothing was done.");
@@ -375,43 +495,40 @@ function requireSiwsIdentity(args: any, action?: string): string {
     throw new Error("This sign-in proof does not name the action it authorises. Nothing was done.");
   if (!verifyEd25519(signedMessage, signature, publicKey))
     throw new Error("Wallet signature verification failed. Nothing was done.");
+  if (action !== undefined && CONSUMED_PROOF_ACTIONS.has(action) &&
+      !consumeProof(signatureBase64, Date.parse(parsed.expirationTime)))
+    throw new Error("This sign-in proof has already been used. Sign in again. Nothing was done.");
   return address;
 }
 
-// --- Badge mirror (D-1) ------------------------------------------------------
-// founderMembershipFor (bundle) accepts tier='founder' rows with
-// (state='active' AND expires_at >= now) or (state='past_due' AND
-// grace_until >= now). The mirror inserts exactly one such row per badge
-// holder lacking a live founder row. expires_at = 2100-01-01 (deliberate,
-// auditable); payment_asset 'SOL' follows the seed rows' convention and no
-// payment is implied: simulated=0, plan_id + checkout_id carry the
-// badge-cohort sentinel an audit reads.
-const MIRROR_EXPIRES_AT = 4102444800000; // 2100-01-01T00:00:00Z
-function mirrorBadgeHolder(memberId: number): void {
-  const now = Date.now();
-  const live = sqlite.query(
-    `SELECT id FROM memberships WHERE member_id = ? AND tier = 'founder'
-       AND ((state = 'active' AND expires_at >= ?) OR (state = 'past_due' AND grace_until >= ?))`,
-  ).get(memberId, now, now);
-  if (live) return;
-  sqlite.query(
-    `INSERT INTO memberships (member_id, tier, state, payment_asset, simulated,
-       checkout_id, plan_id, subscription_key, period_started_at, expires_at,
-       grace_until, cancel_at_period_end, created_at)
-     VALUES (?, 'founder', 'active', 'SOL', 0, ?, 'badge-cohort', NULL, ?, ?, NULL, 0, ?)`,
-  ).run(memberId, `badge-cohort:${memberId}`, now, MIRROR_EXPIRES_AT, now);
-}
-function badgeMirrorSweep(): void {
-  const holders = sqlite.query(
-    `SELECT id FROM members WHERE is_founding_member = 1`,
-  ).all() as { id: number }[];
-  for (const h of holders) {
-    try { mirrorBadgeHolder(h.id); } catch (e) { console.error("badge mirror failed for member", h.id, e); }
-  }
+// --- Founding Member mark (Phase 3; replaces the D-1 badge mirror) ----------
+// The Phase 2 mirror upserted a lifetime tier='founder' membership row
+// (expiry 2100-01-01) for every badge holder, and the free
+// claimFoundingSpot action minted badges — together they manufactured
+// a founder TIER with lounge access and toll exemptions that the price
+// model of record (2026-11-27) does not contain (destroy list M-3).
+// Both are deleted. What remains is the mark itself, re-pointed to the
+// ratified basis (build spec S7): the first FOUNDING_MARK_CAP members
+// to COMPLETE a pass or Prestige purchase are stamped
+// is_founding_member = 1 with the next founding_number. The mark is
+// cosmetic — nothing in this wrapper keys an entitlement, an
+// exemption, or a gate on it.
+function stampFoundingMark(memberId: number): void {
+  const m = sqlite.query(`SELECT is_founding_member FROM members WHERE id = ?`).get(memberId) as any;
+  if (!m || Number(m.is_founding_member ?? 0) === 1) return;
+  const top = sqlite.query(
+    `SELECT COALESCE(MAX(founding_number), 0) AS n FROM members WHERE is_founding_member = 1`,
+  ).get() as any;
+  const next = Number(top?.n ?? 0) + 1;
+  if (next > FOUNDING_MARK_CAP) return;
+  sqlite.query(`UPDATE members SET is_founding_member = 1, founding_number = ? WHERE id = ?`)
+    .run(next, memberId);
 }
 
 // --- Throttles ---------------------------------------------------------------
-const THROTTLED = new Set(["registerProspector", "claimFoundingSpot"]);
+// Phase 3: claimFoundingSpot no longer exists (M-3), so it leaves the
+// throttled set; registerProspector remains the scarce write.
+const THROTTLED = new Set(["registerProspector"]);
 const BUCKET_CAPACITY = 10;          // burst
 const BUCKET_REFILL_MS = 60_000;     // +1 token per minute thereafter
 const buckets = new Map<string, { tokens: number; updated: number }>();
@@ -494,25 +611,33 @@ CREATE TABLE IF NOT EXISTS pin_parked (
   hours INTEGER NOT NULL,
   parked_at INTEGER NOT NULL
 );
--- Late checkout surfaces (join / prestige / commercial). These follow
+-- Late checkout surfaces (pass / prestige / commercial). These follow
 -- post_sessions deliberately: destination and amount are bound at
 -- creation, timeliness is judged by the payment's blockTime (A4), and
 -- the signature is claimed in spent_signatures before the paid state
--- moves (A7). join_sessions.member_id is NULL until completion stamps
--- the member row it created. forward_apply_credits is the O1 record:
--- an exact-or-partial payment that demonstrably landed at the Relay
--- but could not be served is credited toward a later paid action,
--- never silently pocketed and never reusable as a fresh signature.
-CREATE TABLE IF NOT EXISTS join_sessions (
+-- moves (A7). pass_sessions.member_id is NULL until completion stamps
+-- the member row it created (a first pass purchase IS the membership
+-- act — the 5,000 SKR join gate is abolished, destroy list M-5).
+-- usd_cents is the CHARGED price (after the ORE 30% discount when the
+-- asset is ORE); list_usd_cents is the price of record before it.
+-- forward_apply_credits is the O1 record: an exact-or-partial payment
+-- that demonstrably landed at the Relay but could not be served is
+-- credited toward a later paid action, never silently pocketed and
+-- never reusable as a fresh signature. (The table survives the join
+-- surface that introduced it; pass completions record into it too.)
+CREATE TABLE IF NOT EXISTS pass_sessions (
   id TEXT PRIMARY KEY,
   member_id INTEGER,
   wallet TEXT NOT NULL,
   display_name TEXT,
   skr_name TEXT,
+  product TEXT NOT NULL,
+  tier TEXT NOT NULL,
   asset TEXT NOT NULL DEFAULT 'SKR',
   mint TEXT NOT NULL,
   amount INTEGER NOT NULL,
-  skr_price INTEGER NOT NULL,
+  usd_cents INTEGER NOT NULL,
+  list_usd_cents INTEGER NOT NULL,
   destination TEXT NOT NULL,
   reference_pubkey TEXT UNIQUE,
   signature TEXT UNIQUE,
@@ -536,6 +661,31 @@ CREATE TABLE IF NOT EXISTS forward_apply_credits (
   created_at INTEGER NOT NULL,
   applied_at INTEGER,
   note TEXT
+);
+-- Pin auction (Phase 3): a member's standing bid on their own thread,
+-- and the awards the settle step issues. An award is a PLEDGE record
+-- only — settlement (escrow, refunds, tie-breaks) is owner-open and
+-- not built, so an award collects no payment and writes no pin.
+CREATE TABLE IF NOT EXISTS pin_bids (
+  id TEXT PRIMARY KEY,
+  member_id INTEGER NOT NULL,
+  wallet TEXT NOT NULL,
+  thread_id INTEGER NOT NULL,
+  bid_usd_cents INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'standing' CHECK(status IN ('standing','won')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pin_awards (
+  id TEXT PRIMARY KEY,
+  bid_id TEXT NOT NULL,
+  member_id INTEGER NOT NULL,
+  thread_id INTEGER NOT NULL,
+  bid_usd_cents INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'awarded-unpaid' CHECK(status IN ('awarded-unpaid')),
+  awarded_at INTEGER NOT NULL,
+  slot_starts_at INTEGER NOT NULL,
+  slot_ends_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS prestige_sessions (
   id TEXT PRIMARY KEY,
@@ -662,15 +812,6 @@ function treasuryWallet(): string {
 }
 function memberByWallet(wallet: string): Record<string, any> | null {
   return sqlite.query(`SELECT * FROM members WHERE wallet = ?`).get(wallet) as Record<string, any> | null;
-}
-function isFounderMember(member: Record<string, any>): boolean {
-  if (Number(member.is_founding_member ?? 0) === 1) return true;
-  const now = Date.now();
-  const row = sqlite.query(
-    `SELECT id FROM memberships WHERE member_id = ? AND tier = 'founder'
-       AND ((state = 'active' AND expires_at >= ?) OR (state = 'past_due' AND grace_until >= ?))`,
-  ).get(member.id, now, now);
-  return !!row;
 }
 function genReferencePubkey(): string {
   const bytes = new Uint8Array(32);
@@ -922,7 +1063,7 @@ function releaseSignature(signature: string): void {
   sqlite.query(`DELETE FROM spent_signatures WHERE signature = ?`).run(signature);
 }
 
-// --- Join / prestige / commercial checkout surfaces ------------------------------
+// --- Pass / prestige / commercial checkout surfaces ------------------------------
 // These surfaces share post_sessions' invariants rather than inventing a
 // second money machine: SIWS-bound wallet, stored destination, fixed
 // amount, one-use reference, A4 blockTime timeliness, and an A7 registry
@@ -1001,112 +1142,187 @@ async function inspectReferencePayment(o: {
   return { ok: false, kind: "none-timely" };
 }
 
-type JoinSessionRow = {
+type PassSessionRow = {
   id: string; member_id: number | null; wallet: string; display_name: string | null; skr_name: string | null;
-  asset: string; mint: string; amount: number; skr_price: number; destination: string;
+  product: string; tier: string; asset: string; mint: string; amount: number;
+  usd_cents: number; list_usd_cents: number; destination: string;
   reference_pubkey: string | null; signature: string | null; status: string; created_at: number;
   pay_expires_at: number; verified_at: number | null; completed_at: number | null;
 };
-function getJoinSessionRow(id: string): JoinSessionRow | null {
-  return sqlite.query(`SELECT * FROM join_sessions WHERE id = ?`).get(id) as JoinSessionRow | null;
+function getPassSessionRow(id: string): PassSessionRow | null {
+  return sqlite.query(`SELECT * FROM pass_sessions WHERE id = ?`).get(id) as PassSessionRow | null;
 }
-function joinSessionPublic(s: JoinSessionRow) {
+function passSessionPublic(s: PassSessionRow) {
   return {
-    id: s.id, memberId: s.member_id, wallet: s.wallet, asset: s.asset, mint: s.mint,
-    amount: s.amount, skrPrice: s.skr_price, destination: s.destination,
+    id: s.id, memberId: s.member_id, wallet: s.wallet, product: s.product, tier: s.tier,
+    asset: s.asset, mint: s.mint, amount: s.amount, usdCents: s.usd_cents,
+    listUsdCents: s.list_usd_cents, destination: s.destination,
     reference: s.reference_pubkey, signature: s.signature, status: s.status,
     createdAt: s.created_at, payExpiresAt: s.pay_expires_at,
     verifiedAt: s.verified_at, completedAt: s.completed_at,
   };
 }
-function createJoinSession(args: any): any {
-  validateWrapperArgs("createJoinSession", args, {
-    wallet: "string", displayName: "string?", skrName: "string?",
+// The pass status read is the client's single source for pass state AND
+// prices (Phase 3: the client never hardcodes a price again — destroy
+// list M-6). A member's pass is the memberships row with the furthest
+// expiry; it is active only in state 'active' with time remaining —
+// there is NO grace period (ruled default, price model of record).
+// Legacy bundle rows (tier 'standard') read as Member while live.
+function passStatusFor(member: any): any {
+  const products = Object.entries(PASS_PRODUCTS).map(([key, p]) => ({
+    key, tier: p.tier, usdCents: p.usdCents,
+    oreUsdCents: usdCentsForAsset(p.usdCents, "ORE"), days: p.days, open: p.open,
+  }));
+  if (!member) return { member: false, active: false, tier: null, expiresAt: null, prestige: false, products };
+  if (isPrestigeMember(member))
+    return { member: true, active: true, tier: "prestige", expiresAt: null, prestige: true, products };
+  const row = sqlite.query(
+    `SELECT tier, state, expires_at FROM memberships WHERE member_id = ? ORDER BY expires_at DESC LIMIT 1`,
+  ).get(member.id) as any;
+  const active = !!row && row.state === "active" && Number(row.expires_at) > Date.now();
+  const tier = active ? (TIER_RANK[String(row.tier)] ? String(row.tier) : "member") : null;
+  return {
+    member: true, active, tier,
+    expiresAt: row ? Number(row.expires_at) : null, prestige: false, products,
+  };
+}
+function getPassStatus(args: any): any {
+  validateWrapperArgs("getPassStatus", args, { wallet: "string" });
+  return passStatusFor(memberByWallet(args.wallet));
+}
+// Renewal semantics: paid time never shortens. A completion extends
+// from the later of now and the current live expiry, and the tier
+// never drops below what remaining paid time already bought.
+// grace_until is written NULL, always — no grace (ruled default).
+function writePassMembership(memberId: number, product: PassProduct, session: PassSessionRow): void {
+  const now = Date.now();
+  const periodMs = product.days * 86_400_000;
+  const existing = sqlite.query(
+    `SELECT * FROM memberships WHERE member_id = ? ORDER BY expires_at DESC LIMIT 1`,
+  ).get(memberId) as any;
+  const liveBase = existing && existing.state === "active" && Number(existing.expires_at) > now
+    ? Number(existing.expires_at) : now;
+  const expiresAt = liveBase + periodMs;
+  const tier = existing && liveBase > now && (TIER_RANK[String(existing.tier)] ?? 0) > (TIER_RANK[product.tier] ?? 0)
+    ? String(existing.tier) : product.tier;
+  if (existing) {
+    sqlite.query(
+      `UPDATE memberships SET tier = ?, state = 'active', payment_asset = ?, simulated = 0,
+         checkout_id = ?, plan_id = ?, period_started_at = ?, expires_at = ?, grace_until = NULL,
+         cancel_at_period_end = 0, updated_at = ? WHERE id = ?`,
+    ).run(tier, session.asset, session.id, session.product,
+      liveBase > now ? Number(existing.period_started_at ?? now) : now, expiresAt, now, existing.id);
+  } else {
+    sqlite.query(
+      `INSERT INTO memberships (member_id, tier, state, payment_asset, simulated, checkout_id, plan_id,
+         subscription_key, period_started_at, expires_at, grace_until, cancel_at_period_end, created_at)
+       VALUES (?, ?, 'active', ?, 0, ?, ?, NULL, ?, ?, NULL, 0, ?)`,
+    ).run(memberId, tier, session.asset, session.id, session.product, now, expiresAt, now);
+  }
+}
+async function createPassSession(args: any): Promise<any> {
+  validateWrapperArgs("createPassSession", args, {
+    wallet: "string", product: "string", asset: "string?", displayName: "string?", skrName: "string?",
   });
   const wallet = args.wallet as string;
   if (!postSessionThrottleAllows(wallet))
     throw new Error("Too many payment sessions started. Wait a moment and try again.");
-  if (memberByWallet(wallet)) throw new Error("This wallet is already a member. The join checkout is not offered twice.");
+  const productKey = String(args.product);
+  const product = PASS_PRODUCTS[productKey];
+  if (!product) throw new Error("That pass is not offered. Nothing was charged.");
+  if (!product.open)
+    throw new Error("The Syndicate tier is not open yet — what it includes has not been ruled. Nothing was charged.");
+  const member = memberByWallet(wallet);
+  if (member && isPrestigeMember(member))
+    throw new Error("Prestige is a lifetime pass — no further pass purchase is offered. Nothing was charged.");
+  const asset = (args.asset as string) ?? "SKR";
+  if (!ASSETS[asset]) throw new Error("That payment asset is not supported. Nothing was charged.");
   const pending = sqlite.query(
-    `SELECT COUNT(*) AS n FROM join_sessions WHERE wallet = ? AND status = 'pending'`,
+    `SELECT COUNT(*) AS n FROM pass_sessions WHERE wallet = ? AND status = 'pending'`,
   ).get(wallet) as { n: number };
   if (Number(pending.n) >= POST_SESSION_PENDING_CAP)
-    throw new Error("Too many unpaid join sessions are open. Finish or let one expire before starting another.");
-  if (!Number.isFinite(JOIN_PRICE_SKR) || JOIN_PRICE_SKR <= 0)
-    throw new Error("The join price is not configured. Payments are unavailable.");
+    throw new Error("Too many unpaid pass sessions are open. Finish or let one expire before starting another.");
+  const listUsdCents = product.usdCents;
+  const usdCents = usdCentsForAsset(listUsdCents, asset);
+  const amount = await quoteUsdToBaseUnits(asset, usdCents);
   const now = Date.now();
-  const row: JoinSessionRow = {
-    id: crypto.randomUUID(), member_id: null, wallet,
+  const row: PassSessionRow = {
+    id: crypto.randomUUID(), member_id: member?.id ?? null, wallet,
     display_name: args.displayName ?? args.skrName ?? wallet,
     skr_name: args.skrName ?? null,
-    asset: "SKR", mint: ASSETS.SKR.mint, amount: Math.round(JOIN_PRICE_SKR * 1_000_000),
-    skr_price: JOIN_PRICE_SKR, destination: treasuryWallet(), reference_pubkey: genReferencePubkey(),
+    product: productKey, tier: product.tier,
+    asset, mint: ASSETS[asset].mint, amount,
+    usd_cents: usdCents, list_usd_cents: listUsdCents, destination: treasuryWallet(),
+    reference_pubkey: genReferencePubkey(),
     signature: null, status: "pending", created_at: now, pay_expires_at: now + POST_SESSION_TTL_MS,
     verified_at: null, completed_at: null,
   };
   sqlite.query(
-    `INSERT INTO join_sessions (id, member_id, wallet, display_name, skr_name, asset, mint, amount,
-       skr_price, destination, reference_pubkey, signature, status, created_at, pay_expires_at,
-       verified_at, completed_at)
-     VALUES (?, NULL, ?, ?, ?, 'SKR', ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, NULL)`,
-  ).run(row.id, row.wallet, row.display_name, row.skr_name, row.mint, row.amount, row.skr_price,
-    row.destination, row.reference_pubkey, row.created_at, row.pay_expires_at);
-  return joinSessionPublic(row);
+    `INSERT INTO pass_sessions (id, member_id, wallet, display_name, skr_name, product, tier, asset, mint,
+       amount, usd_cents, list_usd_cents, destination, reference_pubkey, signature, status, created_at,
+       pay_expires_at, verified_at, completed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, NULL)`,
+  ).run(row.id, row.member_id, row.wallet, row.display_name, row.skr_name, row.product, row.tier,
+    row.asset, row.mint, row.amount, row.usd_cents, row.list_usd_cents, row.destination,
+    row.reference_pubkey, row.created_at, row.pay_expires_at);
+  return passSessionPublic(row);
 }
-function getJoinSession(args: any): any {
-  validateWrapperArgs("getJoinSession", args, { wallet: "string", sessionId: "string?" });
+function getPassSession(args: any): any {
+  validateWrapperArgs("getPassSession", args, { wallet: "string", sessionId: "string?" });
   if (typeof args.sessionId === "string") {
-    const s = getJoinSessionRow(args.sessionId);
-    return { session: s && s.wallet === args.wallet ? joinSessionPublic(s) : null };
+    const s = getPassSessionRow(args.sessionId);
+    return { session: s && s.wallet === args.wallet ? passSessionPublic(s) : null };
   }
   const rows = sqlite.query(
-    `SELECT * FROM join_sessions WHERE wallet = ? ORDER BY created_at DESC LIMIT 20`,
-  ).all(args.wallet) as JoinSessionRow[];
-  return { sessions: rows.map(joinSessionPublic) };
+    `SELECT * FROM pass_sessions WHERE wallet = ? ORDER BY created_at DESC LIMIT 20`,
+  ).all(args.wallet) as PassSessionRow[];
+  return { sessions: rows.map(passSessionPublic) };
 }
-function applyJoinForwardCredit(s: JoinSessionRow, signature: string, amount: number, reason: string): any {
-  if (!claimSignature(signature, "join-forward-apply", s.id))
-    throw new Error("This payment has already been used to pay for something else. Nothing was joined.");
+function applyPassForwardCredit(s: PassSessionRow, signature: string, amount: number, reason: string): any {
+  if (!claimSignature(signature, "pass-forward-apply", s.id))
+    throw new Error("This payment has already been used to pay for something else. Nothing was bought.");
   const now = Date.now();
   const existing = memberByWallet(s.wallet);
   try {
     sqlite.query(
       `INSERT INTO forward_apply_credits (id, wallet, member_id, signature, source_kind,
          source_session_id, asset, amount, destination, status, created_at, applied_at, note)
-       VALUES (?, ?, ?, ?, 'join', ?, ?, ?, ?, 'recorded', ?, NULL, ?)`,
+       VALUES (?, ?, ?, ?, 'pass', ?, ?, ?, ?, 'recorded', ?, NULL, ?)`,
     ).run(crypto.randomUUID(), s.wallet, existing?.id ?? null, signature, s.id, s.asset, amount,
       s.destination, now, reason);
     const upd = sqlite.query(
-      `UPDATE join_sessions SET status = 'forward_applied', signature = ?, verified_at = ?
+      `UPDATE pass_sessions SET status = 'forward_applied', signature = ?, verified_at = ?
        WHERE id = ? AND status = 'pending'`,
     ).run(signature, now, s.id);
-    if (Number(upd.changes) !== 1) throw new Error("join state changed during forward-apply");
+    if (Number(upd.changes) !== 1) throw new Error("pass state changed during forward-apply");
   } catch (e) {
     sqlite.query(`DELETE FROM forward_apply_credits WHERE signature = ?`).run(signature);
     releaseSignature(signature);
-    throw new Error("That join is still being placed — wait a moment and try again. Nothing was joined twice.");
+    throw new Error("That purchase is still being placed — wait a moment and try again. Nothing was bought twice.");
   }
-  const settled = getJoinSessionRow(s.id)!;
+  const settled = getPassSessionRow(s.id)!;
   return {
     ok: false, forwardApplied: true, amountCredited: amount,
-    error: "The payment landed but could not complete this join, so it was recorded as a forward-apply credit toward your next paid action. It was not pocketed and cannot be reused as a payment.",
-    session: joinSessionPublic(settled),
+    error: "The payment landed but could not complete this purchase, so it was recorded as a forward-apply credit toward your next paid action. It was not pocketed and cannot be reused as a payment.",
+    session: passSessionPublic(settled),
   };
 }
-async function completeJoinSession(args: any): Promise<any> {
-  validateWrapperArgs("completeJoinSession", args, { wallet: "string", sessionId: "string" });
-  const s = getJoinSessionRow(String(args.sessionId));
-  if (!s) throw new Error("That join session was not found. Nothing was joined.");
+async function completePassSession(args: any): Promise<any> {
+  validateWrapperArgs("completePassSession", args, { wallet: "string", sessionId: "string" });
+  const s = getPassSessionRow(String(args.sessionId));
+  if (!s) throw new Error("That pass session was not found. Nothing was bought.");
   if (s.wallet !== args.wallet)
-    throw new Error("That join session belongs to a different wallet. Nothing was joined.");
+    throw new Error("That pass session belongs to a different wallet. Nothing was bought.");
   if (s.status === "completed")
-    throw new Error("This join session has already been completed. Nothing was joined twice.");
+    throw new Error("This pass session has already been completed. Nothing was bought twice.");
   if (s.status === "forward_applied")
-    throw new Error("This join payment was already recorded as a forward-apply credit. Nothing was joined twice.");
+    throw new Error("This payment was already recorded as a forward-apply credit. Nothing was bought twice.");
   if (s.status === "expired")
-    throw new Error("That join session has expired. Nothing was joined.");
+    throw new Error("That pass session has expired. Nothing was bought.");
   if (s.status !== "pending")
-    throw new Error("That join session cannot be used. Nothing was joined.");
+    throw new Error("That pass session cannot be used. Nothing was bought.");
+  const product = PASS_PRODUCTS[s.product];
+  if (!product) throw new Error("That pass is not offered. Nothing was bought.");
   const v = await inspectReferencePayment({
     reference: s.reference_pubkey!, asset: s.asset, amount: s.amount,
     destinationWallet: s.destination, sourceWallet: s.wallet,
@@ -1115,42 +1331,53 @@ async function completeJoinSession(args: any): Promise<any> {
   const now = Date.now();
   if (!v.ok) {
     if (v.signature && v.landedAmount)
-      return applyJoinForwardCredit(s, v.signature, v.landedAmount, `landed-but-refused:${v.reason ?? "unknown"}`);
+      return applyPassForwardCredit(s, v.signature, v.landedAmount, `landed-but-refused:${v.reason ?? "unknown"}`);
     if (v.kind === "refused")
-      throw new Error(`Payment verification refused: ${VERIFY_MESSAGES[v.reason ?? "reference"]} Nothing was joined.`);
+      throw new Error(`Payment verification refused: ${VERIFY_MESSAGES[v.reason ?? "reference"]} Nothing was bought.`);
     if (now > s.pay_expires_at) {
-      sqlite.query(`UPDATE join_sessions SET status = 'expired' WHERE id = ? AND status = 'pending'`).run(s.id);
-      throw new Error("That join session has expired. Nothing was joined.");
+      sqlite.query(`UPDATE pass_sessions SET status = 'expired' WHERE id = ? AND status = 'pending'`).run(s.id);
+      throw new Error("That pass session has expired. Nothing was bought.");
     }
-    throw new Error("No finalized payment found for this join session yet. Wait for confirmation and try again. Nothing was joined.");
+    throw new Error("No finalized payment found for this pass session yet. Wait for confirmation and try again. Nothing was bought.");
   }
-  // Synchronous completion block (A3/A7): membership is re-read
-  // here, after the async verification, and the signature is
-  // claimed before the member row exists.
-  const existing = memberByWallet(s.wallet);
-  if (existing)
-    return applyJoinForwardCredit(s, v.signature!, s.amount, "already-member-at-completion");
-  if (!claimSignature(v.signature!, "join", s.id))
-    throw new Error("This payment has already been used to pay for something else. Nothing was joined.");
+  // Synchronous completion block (A3/A7): membership is re-read here,
+  // after the async verification, and the signature is claimed before
+  // any paid state moves. A first pass purchase creates the member row
+  // (the pass IS the membership act now); a renewal extends the row
+  // the member already has.
+  if (!claimSignature(v.signature!, "pass", s.id))
+    throw new Error("This payment has already been used to pay for something else. Nothing was bought.");
+  let memberId: number | null = null;
   let insertedMemberId: number | null = null;
   try {
-    const info = sqlite.query(
-      `INSERT INTO members (wallet, display_name, created_at, skr_name, skr_verified_at, is_founding_member, founding_number)
-       VALUES (?, ?, ?, ?, ?, 0, NULL)`,
-    ).run(s.wallet, s.display_name ?? s.wallet, now, s.skr_name, s.skr_name ? now : null);
-    insertedMemberId = Number(info.lastInsertRowid);
+    const existing = memberByWallet(s.wallet);
+    if (existing) {
+      memberId = Number(existing.id);
+    } else {
+      const info = sqlite.query(
+        `INSERT INTO members (wallet, display_name, created_at, skr_name, skr_verified_at, is_founding_member, founding_number)
+         VALUES (?, ?, ?, ?, ?, 0, NULL)`,
+      ).run(s.wallet, s.display_name ?? s.wallet, now, s.skr_name, s.skr_name ? now : null);
+      insertedMemberId = Number(info.lastInsertRowid);
+      memberId = insertedMemberId;
+    }
+    writePassMembership(memberId, product, s);
+    stampFoundingMark(memberId);
     const upd = sqlite.query(
-      `UPDATE join_sessions SET status = 'completed', member_id = ?, signature = ?, verified_at = ?, completed_at = ?
+      `UPDATE pass_sessions SET status = 'completed', member_id = ?, signature = ?, verified_at = ?, completed_at = ?
        WHERE id = ? AND status = 'pending'`,
-    ).run(insertedMemberId, v.signature!, now, now, s.id);
-    if (Number(upd.changes) !== 1) throw new Error("join state changed during completion");
+    ).run(memberId, v.signature!, now, now, s.id);
+    if (Number(upd.changes) !== 1) throw new Error("pass state changed during completion");
   } catch (e) {
     if (insertedMemberId != null)
       sqlite.query(`DELETE FROM members WHERE id = ?`).run(insertedMemberId);
     releaseSignature(v.signature!);
-    throw new Error("That join is still being placed — wait a moment and try again. Nothing was joined twice.");
+    throw new Error("That purchase is still being placed — wait a moment and try again. Nothing was bought twice.");
   }
-  return { ok: true, joined: true, memberId: insertedMemberId, session: joinSessionPublic(getJoinSessionRow(s.id)!) };
+  return {
+    ok: true, memberId, pass: passStatusFor(memberByWallet(s.wallet)),
+    session: passSessionPublic(getPassSessionRow(s.id)!),
+  };
 }
 
 type PrestigeSessionRow = {
@@ -1269,6 +1496,9 @@ async function completePrestigeSession(args: any): Promise<any> {
       `INSERT INTO prestige_holders (member_id, wallet, session_id, signature, granted_at)
        VALUES (?, ?, ?, ?, ?)`,
     ).run(s.member_id, s.wallet, s.id, v.signature!, now);
+    // A Prestige purchase is a founding-basis purchase too (S7): the
+    // first 1,000 paying members carry the cosmetic mark.
+    stampFoundingMark(s.member_id);
     const upd = sqlite.query(
       `UPDATE prestige_sessions SET status = 'completed', signature = ?, verified_at = ?, completed_at = ?
        WHERE id = ? AND status = 'pending'`,
@@ -1295,7 +1525,8 @@ function getCommercialSessionRow(id: string): CommercialSessionRow | null {
 function commercialSessionPublic(s: CommercialSessionRow) {
   return {
     id: s.id, kind: "commercial", memberId: s.member_id, wallet: s.wallet, asset: s.asset,
-    mint: s.mint, amount: s.amount, usdCents: s.usd_cents, destination: s.destination,
+    mint: s.mint, amount: s.amount, usdCents: s.usd_cents, listUsdCents: COMMERCIAL_PRICE_CENTS,
+    destination: s.destination,
     reference: s.reference_pubkey, signature: s.signature, status: s.status,
     createdAt: s.created_at, payExpiresAt: s.pay_expires_at, verifiedAt: s.verified_at,
     consumeExpiresAt: s.consume_expires_at, resultRef: s.result_ref,
@@ -1315,11 +1546,14 @@ async function createCommercialSession(args: any): Promise<any> {
   ).get(member.id) as { n: number };
   if (Number(pending.n) >= POST_SESSION_PENDING_CAP)
     throw new Error("Too many unpaid commercial sessions are open. Finish or let one expire before starting another.");
-  const amount = await quoteUsdToBaseUnits(asset, COMMERCIAL_PRICE_CENTS);
+  // Phase 3: the ORE 30% discount applies here too (price model of
+  // record) — usd_cents stores the CHARGED price for the chosen asset.
+  const chargedCents = usdCentsForAsset(COMMERCIAL_PRICE_CENTS, asset);
+  const amount = await quoteUsdToBaseUnits(asset, chargedCents);
   const now = Date.now();
   const row: CommercialSessionRow = {
     id: crypto.randomUUID(), member_id: member.id, wallet, asset, mint: ASSETS[asset].mint,
-    amount, usd_cents: COMMERCIAL_PRICE_CENTS, destination: treasuryWallet(),
+    amount, usd_cents: chargedCents, destination: treasuryWallet(),
     reference_pubkey: genReferencePubkey(), signature: null, status: "pending",
     created_at: now, pay_expires_at: now + POST_SESSION_TTL_MS, verified_at: null,
     dispatched_at: null, consume_expires_at: null, result_ref: null,
@@ -1549,8 +1783,8 @@ function listUnanswered(args: any): any {
 }
 // R9: the Catch-Up. The read is a pure function of (member, watermark):
 // what became visible TO THIS MEMBER since the watermark — new threads
-// (others', in surfaces the member may open: public, the VIP board for
-// holders, the founder lounge for founders), replies to the member's
+// (others', in surfaces the member may open: public, and the VIP board
+// for holders), replies to the member's
 // threads, tips received, and pin changes derived from the pin records
 // (a deferred pin is not an activation; its activation rewrites
 // starts_at and is seen then). The response carries `through`, the
@@ -1569,7 +1803,9 @@ function getCatchUp(args: any): any {
   const through = Date.now();
   const vipId = vipCategoryId();
   const canVip = isPrestigeMember(member) ? 1 : 0;
-  const canFounder = isFounderMember(member) ? 1 : 0;
+  // Phase 3: the founder-audience clause is gone with the founder tier
+  // (M-3) — the Founding Member mark is cosmetic and opens nothing, so
+  // founder-audience threads no longer surface in catch-up for anyone.
   const newThreads = sqlite.query(
     `SELECT t.id, t.title, t.category_id, t.created_at,
             c.name AS category_name, m.display_name AS author_name
@@ -1577,10 +1813,10 @@ function getCatchUp(args: any): any {
      LEFT JOIN categories c ON c.id = t.category_id
      LEFT JOIN members m ON m.id = t.author_id
      WHERE t.is_hidden = 0 AND t.created_at > ? AND t.author_id <> ?
-       AND (t.audience = 'public' OR (t.audience = 'founder' AND ? = 1))
+       AND t.audience = 'public'
        AND (? IS NULL OR t.category_id <> ? OR ? = 1)
      ORDER BY t.created_at ASC, t.id ASC`,
-  ).all(wm, member.id, canFounder, vipId, vipId, canVip) as any[];
+  ).all(wm, member.id, vipId, vipId, canVip) as any[];
   const repliesToMine = sqlite.query(
     `SELECT r.id, r.thread_id, r.created_at, t.title AS thread_title,
             m.display_name AS author_name
@@ -1759,60 +1995,20 @@ function postSessionThrottleAllows(wallet: string): boolean {
   b.tokens -= 1; postSessionBuckets.set(key, b); return true;
 }
 async function createPostSession(args: any): Promise<any> {
-  // args.wallet is the VERIFIED SIWS identity (B2) — the session binds
-  // to it at creation (A11), never to a client-asserted string.
+  // Phase 3 (destroy list M-4): the post toll is ABOLISHED — the $3.50
+  // thread fee (and the reply fee before it) contradicts the price
+  // model of record (2026-11-27: posting is included with an active
+  // pass). No post session is ever created again; the action remains
+  // only to refuse by name, so an old client hears the new rule
+  // instead of a generic failure. Posting itself is pass-gated at
+  // dispatch (postGatePreDispatch). Legacy post_sessions rows stay
+  // readable via getPostSession and settle via the boot reconciliation.
   validateWrapperArgs("createPostSession", args, {
     wallet: "string", kind: "string", audience: "string?", asset: "string?",
   });
-  const wallet = args.wallet as string;
-  if (!postSessionThrottleAllows(wallet))
-    throw new Error("Too many payment sessions started. Wait a moment and try again.");
   const kind = args.kind;
   if (kind !== "thread" && kind !== "reply") throw new Error("Post session kind must be \"thread\" or \"reply\".");
-  // Split amendment (owner, 2026-11-02 12:02): the $3.50 fee applies
-  // to THREAD creation only — replies are free for members, so a
-  // reply session is a thing that no longer exists to sell. Refused
-  // by name, before any exemption answer: there is nothing to exempt.
-  if (kind === "reply")
-    throw new Error("Replies are free for members — no payment session is created for a reply.");
-  const audience = args.audience ?? "public";
-  if (audience !== "public" && audience !== "founder") throw new Error("Unknown post audience.");
-  const asset = args.asset ?? "SKR";
-  if (!ASSETS[asset]) throw new Error(`Unsupported payment asset ${asset}.`);
-  const member = memberByWallet(wallet);
-  if (!member) throw new Error("Register before posting.");
-  if (audience === "founder" && FOUNDER_AUDIENCE_MODE === "exempt" && isFounderMember(member))
-    return { exempt: true, kind, audience, asset, note: "Founder posts are exempt from the post toll in this build." };
-  // M2 prestige consumer (create side): a holder never starts a thread
-  // session — the exemption is the wrapper's status read, and the gate
-  // re-checks it at dispatch, so this answer is a courtesy, not a grant.
-  if (kind === "thread" && isPrestigeMember(member))
-    return { exempt: true, kind, audience, asset, note: "Prestige holders are exempt from the thread fee in this build." };
-  const pending = sqlite.query(
-    `SELECT COUNT(*) AS n FROM post_sessions WHERE member_id = ? AND status = 'pending'`,
-  ).get(member.id) as { n: number };
-  if (Number(pending.n) >= POST_SESSION_PENDING_CAP)
-    throw new Error("Too many unpaid payment sessions are open. Finish or let one expire before starting another.");
-  const usdCents = POST_PRICE_THREAD_CENTS; // kind is thread-only here — reply sessions are refused above
-  const amount = await quoteUsdToBaseUnits(asset, usdCents);
-  const destination = treasuryWallet(); // stored on the row (A2)
-  const now = Date.now();
-  const row: PostSessionRow = {
-    id: crypto.randomUUID(), member_id: member.id, wallet, kind, audience, asset, amount,
-    usd_cents: usdCents,
-    destination, reference_pubkey: genReferencePubkey(), signature: null, status: "pending",
-    created_at: now, pay_expires_at: now + POST_SESSION_TTL_MS, verified_at: null,
-    dispatched_at: null, consume_expires_at: null, result_ref: null,
-    dispatch_title: null, dispatch_body: null,
-  };
-  sqlite.query(
-    `INSERT INTO post_sessions (id, member_id, wallet, kind, audience, asset, amount, usd_cents, destination,
-       reference_pubkey, signature, status, created_at, pay_expires_at, verified_at, dispatched_at,
-       consume_expires_at, result_ref, dispatch_title, dispatch_body)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)`,
-  ).run(row.id, row.member_id, row.wallet, row.kind, row.audience, row.asset, row.amount, row.usd_cents,
-    row.destination, row.reference_pubkey, row.created_at, row.pay_expires_at);
-  return postSessionPublic(row);
+  throw new Error("Posting is included with an active pass — no payment session is created for a post. Nothing was charged.");
 }
 function getPostSession(args: any): any {
   validateWrapperArgs("getPostSession", args, { wallet: "string", sessionId: "string?" });
@@ -1881,136 +2077,41 @@ function postSessionSweep(): void {
 // the bundle call.
 async function postGatePreDispatch(action: string, args: any): Promise<{ sessionId: string | null; args: any }> {
   const { postSessionId, ...rest } = args ?? {};
-  const cleanArgs = rest;
-  const kind = action === "createThread" ? "thread" : "reply";
-  let audience = "public";
+  const cleanArgs = rest; // a legacy postSessionId is stripped and ignored — never verified, never consumed
   let targetCategoryId: number | null = null;
   if (action === "createThread") {
-    audience = args.audience ?? "public";
     targetCategoryId = Number(args.categoryId) || null;
   } else {
-    const t = sqlite.query(`SELECT audience, category_id FROM threads WHERE id = ?`).get(Number(args.threadId)) as { audience: string; category_id: number } | null;
+    const t = sqlite.query(`SELECT category_id FROM threads WHERE id = ?`).get(Number(args.threadId)) as { category_id: number } | null;
     if (!t) return { sessionId: null, args: cleanArgs }; // bundle refuses the unknown thread
-    audience = t.audience ?? "public";
     targetCategoryId = Number(t.category_id) || null;
   }
   const member = memberByWallet(args.wallet);
   if (!member) {
-    // Split amendment: the reply gate IS membership, checked here —
-    // a non-member's reply is refused by the wrapper itself, not
-    // left to the bundle. Threads keep the standing shape below.
+    // The reply gate IS membership, checked here — a non-member's
+    // reply is refused by the wrapper itself. Threads keep the
+    // standing shape: the bundle refuses non-members itself.
     if (action === "createReply")
       throw new Error("Replies are for members — register before replying. Nothing was posted.");
-    return { sessionId: null, args: cleanArgs }; // bundle refuses non-members itself
+    return { sessionId: null, args: cleanArgs };
   }
-  // M2 VIP write gate: the board's posts are holders-only, checked
-  // BEFORE any session logic — a non-holder's paid session must never
-  // buy a way in, and no session is verified or consumed on a VIP
-  // refusal. Holders post in their own board fee-free (the tier's
-  // exemption covers its own surface first).
+  // M2 VIP write gate (unchanged): the board's posts are holders-only,
+  // checked BEFORE the pass gate — a pass never buys a way into the
+  // VIP board, and holders post in their own board on their lifetime
+  // pass.
   const vipId = vipCategoryId();
   if (vipId != null && targetCategoryId === vipId) {
     if (!isPrestigeMember(member))
       throw new Error("The VIP board is for prestige holders. Nothing was posted.");
     return { sessionId: null, args: cleanArgs };
   }
-  // Split amendment (owner, 2026-11-02 12:02): replies are FREE for
-  // members — membership (checked above, on the SIWS-verified wallet)
-  // is the whole reply gate, and the VIP gate has already run, so
-  // holders-only boards stay holders-only. A presented postSessionId
-  // was stripped into cleanArgs at the top and is IGNORED here:
-  // never verified, never consumed. There is no reply session left
-  // to settle (createPostSession refuses the kind), and refusing the
-  // reply over a legacy attachment would punish an old client for
-  // the wrapper's own retired shape.
-  if (action === "createReply") return { sessionId: null, args: cleanArgs };
-  // B10/M14: an exempt founder ANNOUNCEMENT is a public-republication
-  // channel — the only thing keeping it private today is
-  // first_strike_delay_hours being NULL, which a settings change could
-  // silently lift. Announcements therefore never ride the exemption: an
-  // announcement requires a paid PUBLIC session at creation, like any
-  // public post. first_strike_delay_hours stays NULL (flip row 21).
-  const isAnnouncement = action === "createThread" && args.isAnnouncement === true;
-  let expectedAudience = audience;
-  if (audience === "founder" && FOUNDER_AUDIENCE_MODE === "exempt" && isFounderMember(member)) {
-    if (!isAnnouncement) return { sessionId: null, args: cleanArgs };
-    expectedAudience = "public";
-  }
-  // M2 prestige consumer (gate side): the tier's permanent thread-fee
-  // exemption, read from prestige_holders at dispatch — never from a
-  // client claim. Threads only: replies never reach this far (the
-  // membership gate above returns first), and the exemption's ruled
-  // scope is the thread fee in any case.
-  if (kind === "thread" && isPrestigeMember(member))
-    return { sessionId: null, args: cleanArgs };
-  if (typeof postSessionId !== "string" || !postSessionId)
-    throw new Error("Posting is paid in this build — start a payment session first (the app creates one automatically). Nothing was posted.");
-  const s = getPostSessionRow(postSessionId);
-  if (!s) throw new Error("That payment session was not found. Nothing was posted.");
-  if (s.member_id !== member.id || s.wallet !== args.wallet)
-    throw new Error("That payment session belongs to a different wallet. Nothing was posted.");
-  if (s.kind !== kind)
-    throw new Error(`That payment session pays for a ${s.kind}, not a ${kind}. Nothing was posted.`);
-  if (s.audience !== expectedAudience)
-    throw new Error("That payment session was created for a different audience. Nothing was posted.");
-  if (!s.destination)
-    throw new Error("That payment session predates destination binding and cannot be verified. Start a new session. Nothing was posted.");
-  const now = Date.now();
-  if (s.status === "consumed")
-    throw new Error("This post session has already been used. Nothing was posted.");
-  if (s.status === "expired")
-    throw new Error("That payment session has expired. Nothing was posted.");
-  if (s.status === "dispatched")
-    throw new Error("That post is still being placed — wait a moment and try again. Nothing was posted twice.");
-  if (s.status === "pending") {
-    const v = await verifyTransferByReference({
-      reference: s.reference_pubkey!, asset: s.asset, amount: s.amount,
-      destinationWallet: s.destination, sourceWallet: s.wallet,
-      windowStart: s.created_at, windowEnd: s.pay_expires_at,
-    });
-    if (!v.ok) {
-      if (v.kind === "refused")
-        throw new Error(`Payment verification refused: ${VERIFY_MESSAGES[v.reason ?? "reference"]} Nothing was posted.`);
-      // A4: no timely candidate. Only the clock running out — with no
-      // timely finalized payment behind it — expires the session.
-      if (now > s.pay_expires_at) {
-        sqlite.query(`UPDATE post_sessions SET status = 'expired' WHERE id = ? AND status = 'pending'`).run(s.id);
-        throw new Error("That payment session has expired. Nothing was posted.");
-      }
-      throw new Error("No finalized payment found for this session yet. Wait for confirmation and try again. Nothing was posted.");
-    }
-    // A7/A3: claim the signature in the global registry AND flip the
-    // session in the same synchronous block — the conditional UPDATEs
-    // are the race defense, not a check-then-write pair. A registry
-    // conflict is the named replay refusal, never a raw DB error.
-    const claimed = claimSignature(v.signature!, "post", s.id);
-    if (!claimed)
-      throw new Error("This payment has already been used to pay for something else. Nothing was posted.");
-    const upd = sqlite.query(
-      `UPDATE post_sessions SET status = 'verified', signature = ?, verified_at = ?, consume_expires_at = ?
-       WHERE id = ? AND status = 'pending'`,
-    ).run(v.signature!, now, now + CONSUME_WINDOW_MS, s.id);
-    if (Number(upd.changes) !== 1) {
-      releaseSignature(v.signature!);
-      throw new Error("That post is still being placed — wait a moment and try again. Nothing was posted twice.");
-    }
-    s.status = "verified"; s.signature = v.signature!;
-    s.verified_at = now; s.consume_expires_at = now + CONSUME_WINDOW_MS;
-  }
-  if (s.status === "verified") {
-    if (s.consume_expires_at != null && now > s.consume_expires_at) {
-      sqlite.query(`UPDATE post_sessions SET status = 'expired' WHERE id = ? AND status = 'verified'`).run(s.id);
-      throw new Error("That payment session has expired. Nothing was posted.");
-    }
-    const claim = sqlite.query(
-      `UPDATE post_sessions SET status = 'dispatched', dispatched_at = ?, dispatch_title = ?, dispatch_body = ?
-       WHERE id = ? AND status = 'verified'`,
-    ).run(now, action === "createThread" ? String(args.title ?? "") : null, String(args.body ?? ""), s.id);
-    if (Number(claim.changes) !== 1)
-      throw new Error("That post is still being placed — wait a moment and try again. Nothing was posted twice.");
-    return { sessionId: s.id, args: cleanArgs };
-  }
-  throw new Error("That payment session cannot be used. Nothing was posted.");
+  // Phase 3 pass gate: posting — threads and replies alike — needs an
+  // ACTIVE pass (Member / Operator / Syndicate, or Prestige lifetime).
+  // There is no fee, no session, and no grace period: a lapsed pass is
+  // read-only (price model of record 2026-11-27).
+  if (!passStatusFor(member).active)
+    throw new Error("Posting needs an active pass — a lapsed pass is read-only. Nothing was posted.");
+  return { sessionId: null, args: cleanArgs };
 }
 function postGateSettle(sessionId: string, action: string, out: any): void {
   if (out && out.ok === false) { postGateRelease(sessionId); return; }
@@ -2199,30 +2300,11 @@ function tipFeeLegSweep(): void {
 }
 
 // --- Paid pins (packet §1.7/§7 item 9; A9) -----------------------------------------
-function livePinEndsAt(): number | null {
-  const row = sqlite.query(
-    `SELECT MIN(ends_at) AS ends FROM paid_pins WHERE status = 'active' AND ends_at > ?`,
-  ).get(Date.now()) as { ends: number | null } | null;
-  return row?.ends ?? null;
-}
-function slotTakenError(): Error {
-  const ends = livePinEndsAt();
-  const until = ends ? ` The top slot is taken until ${new Date(ends).toISOString()}.` : "";
-  return new Error(`Only ${PAID_PIN_CAP} paid pin runs at a time.${until} Nothing was charged.`);
-}
-function countSlotHolders(): number {
-  const now = Date.now();
-  const live = sqlite.query(
-    `SELECT COUNT(*) AS n FROM paid_pins WHERE status = 'active' AND ends_at > ?`,
-  ).get(now) as { n: number };
-  const pendingSessions = sqlite.query(
-    `SELECT COUNT(*) AS n FROM paid_pin_sessions WHERE status = 'pending' AND expires_at > ?`,
-  ).get(now) as { n: number };
-  const reservations = sqlite.query(
-    `SELECT COUNT(*) AS n FROM pin_slot_reservations WHERE expires_at > ?`,
-  ).get(now) as { n: number };
-  return Number(live.n) + Number(pendingSessions.n) + Number(reservations.n);
-}
+// Phase 3: the flat checkout's slot-reservation machinery
+// (slotTakenError / countSlotHolders / pin_slot_reservations) is
+// deleted with the checkout it served. What remains is the deferred
+// activation the auction's settle step also drives: a parked pin
+// takes its slot, with a fresh full window, when one frees.
 function activateDeferredPins(): void {
   const now = Date.now();
   for (;;) {
@@ -2244,77 +2326,104 @@ function activateDeferredPins(): void {
     else return; // lost a race with another activation — stop and retry next sweep
   }
 }
-// A9: the reservation is taken SYNCHRONOUSLY in the create pre-dispatch —
-// no await separates the count from the insert, so two creates in one
-// process cannot both see a free slot. The reservation is what the
-// second creator is refused against; it is released the moment the
-// bundle session exists (the session's pending row carries the count
-// from then on) or the create fails.
-function pinCreatePreDispatch(args: any): string {
+// --- Pin auction (Phase 3; replaces the flat pin checkout) -------------------
+// Ruled shape (2026-12-03): 2 slots, 12-hour windows, $50 floor. A
+// member with an active pass bids on their OWN thread; one standing
+// bid per member (a new bid replaces it). The settle step ports the
+// kingdom stub's scheduleWin semantics: a win is DEFERRED — it starts
+// when a slot frees, never early — and an exact tie at the top has NO
+// winner, because tie-breaks are owner-open and are never invented.
+// SETTLEMENT IS WIRED OFF: an award is a pledge record only. It
+// collects no payment and writes no paid_pins row; escrow, refunds,
+// and nonpayment handling ship only when the owner rules them.
+function settlePinAuction(): void {
   activateDeferredPins();
-  sqlite.query(`DELETE FROM pin_slot_reservations WHERE expires_at <= ?`).run(Date.now());
-  if (countSlotHolders() >= PAID_PIN_CAP) throw slotTakenError();
-  const member = memberByWallet(args.wallet);
-  if (!member) return ""; // bundle refuses non-members itself; nothing to reserve for
-  const id = crypto.randomUUID();
   const now = Date.now();
-  sqlite.query(
-    `INSERT INTO pin_slot_reservations (id, member_id, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-  ).run(id, member.id, now, now + POST_SESSION_TTL_MS);
-  if (countSlotHolders() > PAID_PIN_CAP) {
-    sqlite.query(`DELETE FROM pin_slot_reservations WHERE id = ?`).run(id);
-    throw slotTakenError();
+  for (;;) {
+    const live = sqlite.query(
+      `SELECT COUNT(*) AS n FROM paid_pins WHERE status = 'active' AND ends_at > ?`,
+    ).get(now) as { n: number };
+    const awards = sqlite.query(
+      `SELECT COUNT(*) AS n FROM pin_awards WHERE slot_ends_at > ?`,
+    ).get(now) as { n: number };
+    if (Number(live.n) + Number(awards.n) >= PAID_PIN_CAP) return;
+    const top = sqlite.query(
+      `SELECT * FROM pin_bids WHERE status = 'standing'
+       ORDER BY bid_usd_cents DESC, created_at ASC LIMIT 2`,
+    ).all() as any[];
+    if (!top.length) return;
+    if (top.length > 1 && Number(top[1].bid_usd_cents) === Number(top[0].bid_usd_cents))
+      return; // exact tie at the top: no winner — tie-breaks are owner-open
+    const winner = top[0];
+    sqlite.query(
+      `INSERT INTO pin_awards (id, bid_id, member_id, thread_id, bid_usd_cents, status, awarded_at, slot_starts_at, slot_ends_at)
+       VALUES (?, ?, ?, ?, ?, 'awarded-unpaid', ?, ?, ?)`,
+    ).run(crypto.randomUUID(), winner.id, winner.member_id, winner.thread_id,
+      Number(winner.bid_usd_cents), now, now, now + 12 * 3600_000);
+    sqlite.query(`UPDATE pin_bids SET status = 'won', updated_at = ? WHERE id = ?`).run(now, winner.id);
   }
-  return id;
 }
-function pinCreateRelease(reservationId: string): void {
-  if (reservationId) sqlite.query(`DELETE FROM pin_slot_reservations WHERE id = ?`).run(reservationId);
+function placePinBid(args: any): any {
+  validateWrapperArgs("placePinBid", args, { wallet: "string", threadId: "number", bidUsdCents: "number" });
+  const member = memberByWallet(args.wallet);
+  if (!member) throw new Error("Register before bidding on a pin.");
+  if (!passStatusFor(member).active)
+    throw new Error("Bidding on a pin needs an active pass. Nothing was bid.");
+  const threadId = Math.floor(Number(args.threadId));
+  const thread = sqlite.query(`SELECT id, author_id FROM threads WHERE id = ?`).get(threadId) as any;
+  if (!thread) throw new Error("That thread was not found. Nothing was bid.");
+  if (Number(thread.author_id) !== Number(member.id))
+    throw new Error("Pins are bid on your own threads. Nothing was bid.");
+  const bid = Math.floor(Number(args.bidUsdCents));
+  if (!Number.isFinite(bid) || bid < PIN_AUCTION_FLOOR_CENTS)
+    throw new Error(`Bids start at the $${Math.round(PIN_AUCTION_FLOOR_CENTS / 100)} floor. Nothing was bid.`);
+  const now = Date.now();
+  const existing = sqlite.query(
+    `SELECT id FROM pin_bids WHERE member_id = ? AND status = 'standing'`,
+  ).get(member.id) as any;
+  if (existing) {
+    sqlite.query(`UPDATE pin_bids SET thread_id = ?, bid_usd_cents = ?, updated_at = ? WHERE id = ?`)
+      .run(threadId, bid, now, existing.id);
+  } else {
+    sqlite.query(
+      `INSERT INTO pin_bids (id, member_id, wallet, thread_id, bid_usd_cents, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'standing', ?, ?)`,
+    ).run(crypto.randomUUID(), member.id, args.wallet, threadId, bid, now, now);
+  }
+  settlePinAuction();
+  return getPinAuction({ wallet: args.wallet });
 }
-type PinCompletePlan = { mode: "none" | "decide"; sessionId?: string };
-function pinCompletePreDispatch(args: any): PinCompletePlan {
-  activateDeferredPins();
-  const session = sqlite.query(`SELECT id FROM paid_pin_sessions WHERE id = ?`)
-    .get(String(args.checkoutId)) as { id: string } | null;
-  if (!session) return { mode: "none" }; // bundle refuses the unknown checkout
-  const existing = sqlite.query(`SELECT id FROM paid_pins WHERE session_id = ?`).get(session.id);
-  if (existing) return { mode: "none" };  // idempotent re-complete: the pin already exists
-  // B-10 (Phase 3 audit): NO activate/defer choice is made here. A
-  // count read now is stale the moment the bundle dispatch is
-  // awaited — another pin can activate inside that window. The
-  // choice is re-made in pinCompletePostDispatch on a fresh count.
-  return { mode: "decide", sessionId: session.id };
-}
-function pinCompletePostDispatch(out: any, plan: PinCompletePlan): void {
-  if (plan.mode !== "decide" || !out || out.ok === false || !plan.sessionId) return;
-  // B-10: re-count AFTER the awaited dispatch. The bundle's
-  // completion has written this session's pin row as 'active'; if
-  // the live count (this pin included) now exceeds the cap, this
-  // pin — the last to arrive — is the one parked as deferred. If a
-  // slot freed during the await, the count is within cap and the
-  // pin simply stays active.
-  const liveNow = sqlite.query(
-    `SELECT COUNT(*) AS n FROM paid_pins WHERE status = 'active' AND ends_at > ?`,
-  ).get(Date.now()) as { n: number };
-  if (Number(liveNow.n) <= PAID_PIN_CAP) return;
-  // The loser is never refused after payment (A9): the bundle's own
-  // completion stands (session verified, pin row written), and the
-  // wrapper parks the row as 'deferred' — invisible to listForum, which
-  // only surfaces status='active' — until activation moves it into the
-  // slot with a fresh full window. The response names the deferral.
-  const settings = settingsRow();
-  const hours = Number(settings?.paid_pin_hours ?? 12) || 12;
-  sqlite.query(
-    `INSERT INTO pin_parked (session_id, hours, parked_at) VALUES (?, ?, ?)
-     ON CONFLICT(session_id) DO NOTHING`,
-  ).run(plan.sessionId, hours, Date.now());
-  sqlite.query(
-    `UPDATE paid_pins SET status = 'deferred' WHERE session_id = ? AND status = 'active'`,
-  ).run(plan.sessionId);
-  out.pinDeferred = true;
+function getPinAuction(args: any): any {
+  validateWrapperArgs("getPinAuction", args, { wallet: "string?" });
+  const top = sqlite.query(`SELECT MAX(bid_usd_cents) AS top FROM pin_bids WHERE status = 'standing'`).get() as any;
+  const count = sqlite.query(`SELECT COUNT(*) AS n FROM pin_bids WHERE status = 'standing'`).get() as any;
+  let yourBid: any = null;
+  if (typeof args?.wallet === "string") {
+    const member = memberByWallet(args.wallet);
+    if (member) {
+      const b = sqlite.query(
+        `SELECT * FROM pin_bids WHERE member_id = ? AND status = 'standing'`,
+      ).get(member.id) as any;
+      if (b) yourBid = { threadId: Number(b.thread_id), bidUsdCents: Number(b.bid_usd_cents), updatedAt: Number(b.updated_at) };
+    }
+  }
+  const awards = sqlite.query(
+    `SELECT thread_id, bid_usd_cents, slot_starts_at, slot_ends_at FROM pin_awards ORDER BY awarded_at DESC LIMIT 10`,
+  ).all() as any[];
+  return {
+    floorUsdCents: PIN_AUCTION_FLOOR_CENTS, cap: PAID_PIN_CAP, windowHours: 12,
+    settlementOpen: false,
+    topBidUsdCents: top?.top != null ? Number(top.top) : null,
+    standingBids: Number(count?.n ?? 0),
+    yourBid,
+    awards: awards.map((a: any) => ({
+      threadId: Number(a.thread_id), bidUsdCents: Number(a.bid_usd_cents),
+      startsAt: Number(a.slot_starts_at), endsAt: Number(a.slot_ends_at), status: "awarded-unpaid",
+    })),
+  };
 }
 function pinStateSweep(): void {
-  activateDeferredPins();
-  sqlite.query(`DELETE FROM pin_slot_reservations WHERE expires_at <= ?`).run(Date.now());
+  settlePinAuction();
 }
 // Wrapper-native read: the pin strip's slot state, served whole (the
 // package's vacant-slot amendment: "the wrapper serves each slot's
@@ -2347,22 +2456,28 @@ function getPinSlots(args: any): any {
       endsAt: new Date(Number(p.ends_at)).toISOString(),
     } : { state: "vacant" });
   }
+  const topBid = sqlite.query(`SELECT MAX(bid_usd_cents) AS top FROM pin_bids WHERE status = 'standing'`).get() as any;
+  const bidCount = sqlite.query(`SELECT COUNT(*) AS n FROM pin_bids WHERE status = 'standing'`).get() as any;
   return {
     cap: PAID_PIN_CAP, slots,
     activeCount: live.length, deferredCount: Number(deferred.n),
+    auction: {
+      floorUsdCents: PIN_AUCTION_FLOOR_CENTS,
+      topBidUsdCents: topBid?.top != null ? Number(topBid.top) : null,
+      standingBids: Number(bidCount?.n ?? 0),
+      settlementOpen: false,
+    },
   };
 }
 
 // --- Sweeps: boot reconciliation first (A6), then intervals -----------------------
 reconcileDispatchedSessions();
 reconcileDispatchedCommercialSessions();
-badgeMirrorSweep();
 tipFeeLegSweep();
 pinStateSweep();
 postSessionSweep();
 commercialSessionSweep();
 setInterval(() => {
-  try { badgeMirrorSweep(); } catch (e) { console.error("badge mirror sweep failed", e); }
   try { tipFeeLegSweep(); } catch (e) { console.error("tip fee leg sweep failed", e); }
   try { pinStateSweep(); } catch (e) { console.error("pin state sweep failed", e); }
   try { postSessionSweep(); } catch (e) { console.error("post session sweep failed", e); }
@@ -2419,17 +2534,21 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
     try { return { status: 200, payload: { data: await payOutstandingTipFee(args) } }; }
     catch (e: any) { return { status: 200, payload: { error: e?.message ?? "payOutstandingTipFee failed" } }; }
   }
-  if (action === "createJoinSession") {
-    try { return { status: 200, payload: { data: createJoinSession(args) } }; }
-    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "createJoinSession failed" } }; }
+  if (action === "createPassSession") {
+    try { return { status: 200, payload: { data: await createPassSession(args) } }; }
+    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "createPassSession failed" } }; }
   }
-  if (action === "completeJoinSession") {
-    try { return { status: 200, payload: { data: await completeJoinSession(args) } }; }
-    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "completeJoinSession failed" } }; }
+  if (action === "completePassSession") {
+    try { return { status: 200, payload: { data: await completePassSession(args) } }; }
+    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "completePassSession failed" } }; }
   }
-  if (action === "getJoinSession") {
-    try { return { status: 200, payload: { data: getJoinSession(args) } }; }
-    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "getJoinSession failed" } }; }
+  if (action === "getPassSession") {
+    try { return { status: 200, payload: { data: getPassSession(args) } }; }
+    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "getPassSession failed" } }; }
+  }
+  if (action === "getPassStatus") {
+    try { return { status: 200, payload: { data: getPassStatus(args) } }; }
+    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "getPassStatus failed" } }; }
   }
   if (action === "createPrestigeSession") {
     try { return { status: 200, payload: { data: createPrestigeSession(args) } }; }
@@ -2458,6 +2577,14 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
   if (action === "getPinSlots") {
     try { return { status: 200, payload: { data: getPinSlots(args) } }; }
     catch (e: any) { return { status: 200, payload: { error: e?.message ?? "getPinSlots failed" } }; }
+  }
+  if (action === "placePinBid") {
+    try { return { status: 200, payload: { data: placePinBid(args) } }; }
+    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "placePinBid failed" } }; }
+  }
+  if (action === "getPinAuction") {
+    try { return { status: 200, payload: { data: getPinAuction(args) } }; }
+    catch (e: any) { return { status: 200, payload: { error: e?.message ?? "getPinAuction failed" } }; }
   }
   if (action === "getCatchUp") {
     try { return { status: 200, payload: { data: getCatchUp(args) } }; }
@@ -2511,8 +2638,6 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
   let commercialSessionId: string | null = null;
   let dispatchArgs = args;
   let tipCompletePlan: TipCompletePlan | undefined;
-  let pinReservationId = "";
-  let pinCompletePlan: PinCompletePlan | undefined;
   try {
     if ((action === "createThread" || action === "createReply") && args.commercialSessionId != null) {
       if (action !== "createThread")
@@ -2530,13 +2655,8 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
       tipCompletePlan = await tipCompletePreDispatch(args);
       if (tipCompletePlan.mode === "none" && tipFeeLegBySession(String(args.checkoutId))?.status !== "verified")
         tipCompletePlan = undefined; // unreachable behind the leg checks; belt-and-braces
-    } else if (action === "createPaidPinCheckout") {
-      pinReservationId = pinCreatePreDispatch(args);
-    } else if (action === "completePaidPinCheckout") {
-      pinCompletePlan = pinCompletePreDispatch(args);
     }
   } catch (e: any) {
-    if (pinReservationId) pinCreateRelease(pinReservationId);
     return { status: 200, payload: { error: e?.message ?? "Payment checks failed." } };
   }
   // B11: the bundle's own request schema parses gated dispatch args —
@@ -2548,7 +2668,6 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
     if (!parsed.success) {
       if (postSessionId) postGateRelease(postSessionId);
       if (commercialSessionId) commercialGateRelease(commercialSessionId);
-      if (pinReservationId) pinCreateRelease(pinReservationId);
       tipCompleteReleaseClaim(tipCompletePlan);
       const issue = parsed.error.issues?.[0];
       return { status: 200, payload: { error: `Invalid arguments for this action${issue ? `: ${issue.path.join(".")} ${issue.message}` : ""}. Nothing was done.` } };
@@ -2561,11 +2680,9 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
   } catch (e) {
     if (postSessionId) postGateRelease(postSessionId);
     if (commercialSessionId) commercialGateRelease(commercialSessionId);
-    if (pinReservationId) pinCreateRelease(pinReservationId);
     tipCompleteReleaseClaim(tipCompletePlan);
     throw e;
   }
-  pinCreateRelease(pinReservationId); // the bundle session row now carries the slot count
   if (postSessionId) postGateSettle(postSessionId, action, out);
   if (commercialSessionId) commercialGateSettle(commercialSessionId, out);
   if (action === "createReply") {
@@ -2592,11 +2709,6 @@ async function handleAction(body: any, ip: string): Promise<{ status: number; pa
   if (action === "completeTipCheckout" && tipCompletePlan) {
     try { tipCompletePostDispatch(out, tipCompletePlan); } catch (e) { console.error("tip complete post-dispatch failed", e); }
   }
-  if (action === "completePaidPinCheckout" && pinCompletePlan) {
-    try { pinCompletePostDispatch(out, pinCompletePlan); } catch (e) { console.error("pin complete post-dispatch failed", e); }
-  }
-  if (out?.membership?.tier === "founder" || action === "claimFoundingSpot")
-    badgeMirrorSweep();
   if (action === "listModerationFeed")
     out = stripIdentities(aggregateModerationFeed(out));
   // Read transforms (the moderation-feed precedent): the listForum

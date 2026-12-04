@@ -8,8 +8,8 @@
 // Interim values — the price model of record carries 2 slots and leaves the auction floor open,
 // while FRAMEWORK_PIVOT_DISCORD_2026-11-26.md specifies one slot at a $50/12h floor;
 // the owner confirms both before the auction ships.
-export const PIN_SLOT_COUNT = 2; // OWNER-DETAIL-OPEN: confirm slot count and auction floor
-export const PIN_AUCTION_FLOOR_CENTS = 5000; // OWNER-DETAIL-OPEN: confirm slot count and auction floor
+export const PIN_SLOT_COUNT = 2; // RULED 2026-12-03: 2 slots (the Phase 3 wrapper auction carries the same shape)
+export const PIN_AUCTION_FLOOR_CENTS = 5000; // RULED 2026-12-03: $50 floor (owner ruling, Phase 3)
 export const PIN_WINDOW_MS = 12 * 3600_000;
 
 export function scheduleWin(wins, win, nowMs) {

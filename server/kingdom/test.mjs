@@ -274,7 +274,7 @@ try {
   const w1 = { author_id: "u_a", body: "A", commercial: false, starts_at: T0 - 1000, ends_at: 1800043199000 };
   const w2 = { author_id: "u_b", body: "B", commercial: true, starts_at: T0 - 2000, ends_at: 1800043198000 };
   ok(PIN_SLOT_COUNT === 2 && PIN_AUCTION_FLOOR_CENTS === 5000 && PIN_WINDOW_MS === 43200000,
-    "spotlight auction: interim constants pinned (2 slots, $50 floor, 12h window)");
+    "spotlight auction: ruled constants pinned (2 slots, $50 floor, 12h window)");
   const firstWin = scheduleWin([], { author_id: "u_a", body: "A", commercial: false }, T0);
   ok(firstWin.starts_at === 1800000000000 && firstWin.ends_at === 1800043200000,
     "spotlight auction: first win starts now and runs 12h");

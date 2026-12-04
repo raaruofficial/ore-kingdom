@@ -5,12 +5,19 @@
 // missing B-6 field. Proofs are real ed25519 signatures over the
 // canonical client message shape (the same bytes SiwsMessage.kt
 // builds), made with a throwaway keypair against a locally booted
-// wrapper on a throwaway copy of the custody DB.
+// wrapper on a throwaway DB built from test-seed.sql. The wrapper
+// loads the QUARANTINED bundle via OK_BUNDLE_PATH (fixture only).
+//
+// Phase 3 hardening cases (destroy list m-1/m-2, 2026-12-03): the
+// SIWS domain is pinned (case 11), a nonce is mandatory (case 12),
+// and a proof for a one-shot value action is consumed on first use
+// (case 13).
 //
 // Run: bun run siws-proof.test.mjs
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { copyFileSync, mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +25,9 @@ const PORT = 18392;
 const HERE = new URL(".", import.meta.url).pathname;
 const tmp = mkdtempSync(join(tmpdir(), "ok-siws-proof-"));
 const dbPath = join(tmp, "app.db");
-copyFileSync(join(HERE, "custody-app.db"), dbPath);
+const seedDb = new Database(dbPath, { create: true });
+seedDb.exec(readFileSync(join(HERE, "test-seed.sql"), "utf8"));
+seedDb.close();
 
 // --- base58 (the wrapper derives the address from the raw key) ---
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -49,20 +58,24 @@ const DOMAIN = "orekingdom.137-184-143-128.sslip.io";
 const DISCLOSURE =
   "Your forum name is your wallet. Everything you do here is " +
   "permanently linkable to your on-chain finances";
-function buildMessage({ action = null, issuedAt, expirationTime = null, omit = [] } = {}) {
+function buildMessage({ action = null, issuedAt, expirationTime = null, omit = [], domain = DOMAIN, nonce = "p3testnonce" } = {}) {
   const issued = issuedAt ?? new Date();
   const fields = [
-    `URI: https://${DOMAIN}`,
+    `URI: https://${domain}`,
     "Version: 1",
     "Chain ID: mainnet",
   ];
+  // Canonical field order (wallet-standard): Nonce sits after
+  // Chain ID, before Issued At — the same order SiwsMessage.kt
+  // emits and the wrapper's re-serialization checks.
+  if (!omit.includes("nonce")) fields.push(`Nonce: ${nonce}`);
   if (!omit.includes("issuedAt")) fields.push(`Issued At: ${issued.toISOString()}`);
   if (action !== null) {
     const expiry = expirationTime ?? new Date(issued.getTime() + 300_000);
     if (!omit.includes("expirationTime")) fields.push(`Expiration Time: ${expiry.toISOString()}`);
     if (!omit.includes("requestId")) fields.push(`Request ID: ${action}`);
   }
-  return `${DOMAIN} wants you to sign in with your Solana account:\n${address}\n\n${DISCLOSURE}\n\n${fields.join("\n")}`;
+  return `${domain} wants you to sign in with your Solana account:\n${address}\n\n${DISCLOSURE}\n\n${fields.join("\n")}`;
 }
 function makeProof(opts) {
   const message = buildMessage(opts);
@@ -78,7 +91,8 @@ function makeProof(opts) {
 // --- boot the wrapper ---
 const srv = spawn("bun", ["run", "server.ts"], {
   cwd: HERE,
-  env: { ...process.env, OK_PORT: String(PORT), OK_DB_PATH: dbPath, OK_CLIENT_DIR: tmp },
+  env: { ...process.env, OK_PORT: String(PORT), OK_DB_PATH: dbPath, OK_CLIENT_DIR: tmp,
+    OK_BUNDLE_PATH: join(HERE, "quarantine", "actions.bundle.js") },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let bootLog = "";
@@ -181,7 +195,8 @@ const errOf = (p) => (typeof p?.error === "string" ? p.error : "");
   const p = await act("authenticateSiws", { wallet: address, ...proof });
   const s = JSON.stringify(p);
   const wrapperRefused = ["carries no expiry", "does not name the action",
-    "is stale", "has expired", "carries no issue time",
+    "is stale", "has expired", "carries no issue time", "carries no nonce",
+    "different service", "already been used",
     "A verified sign-in proof is required"].some((t) => s.includes(t));
   check("authenticateSiws accepts a valid B-6 proof at the wrapper",
     !wrapperRefused, s);
@@ -209,6 +224,37 @@ const errOf = (p) => (typeof p?.error === "string" ? p.error : "");
   const p = await act("listForum", { wallet: address, siwsIdentity: proof });
   check("listForum with an expired proof still serves the public read",
     p?.data != null && !errOf(p), JSON.stringify(p).slice(0, 200));
+}
+
+// 11. A proof minted for a DIFFERENT domain fails (m-1: the domain
+//     is pinned, fail closed) — even though its signature verifies.
+{
+  const proof = makeProof({ action: "getCatchUp", domain: "evil.example.com" });
+  const p = await act("getCatchUp", { wallet: address, siwsIdentity: proof });
+  check("proof for a foreign domain fails",
+    errOf(p).includes("different service"), JSON.stringify(p));
+}
+
+// 12. A proof with no nonce fails (m-2: nonce is mandatory).
+{
+  const proof = makeProof({ action: "getCatchUp", omit: ["nonce"] });
+  const p = await act("getCatchUp", { wallet: address, siwsIdentity: proof });
+  check("proof without a nonce fails",
+    errOf(p).includes("carries no nonce"), JSON.stringify(p));
+}
+
+// 13. A proof for a one-shot value action is consumed on first use
+//     (m-2): the first presentation reaches the business layer (the
+//     price source is unconfigured in this harness), the second —
+//     the identical proof bytes — refuses as already used.
+{
+  const proof = makeProof({ action: "createPassSession" });
+  const first = await act("createPassSession", { wallet: address, product: "MEMBER_WEEK", siwsIdentity: proof });
+  const second = await act("createPassSession", { wallet: address, product: "MEMBER_WEEK", siwsIdentity: proof });
+  check("first use of a value-action proof reaches the business layer",
+    !errOf(first).includes("already been used"), JSON.stringify(first));
+  check("replayed value-action proof fails as already used",
+    errOf(second).includes("already been used"), JSON.stringify(second));
 }
 
 srv.kill();
