@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.time.Instant
 
 /**
  * View model: identity (R0) + the read surfaces + the M2 nav core set.
@@ -54,10 +55,17 @@ import org.json.JSONObject
  * M2 identity discipline (wrapper B2): gated actions (posting, the
  * Catch-Up) and VIP read release carry the SIWS proof itself —
  * {messageBase64, signatureBase64, publicKeyBase64} — and the host
- * derives the acting wallet from it. The proof made at sign-in is
- * held in memory only (never persisted: SessionStore deliberately
- * stores no signature material) and re-made on demand when a restored
- * session has none.
+ * derives the acting wallet from it. Proofs are held in memory only
+ * (never persisted: SessionStore deliberately stores no signature
+ * material) and re-made on demand when a restored session has none.
+ *
+ * B-6 (Phase 3 audit): a proof authorises exactly ONE action — its
+ * signed Request ID names that action, its Issued At is fresh, and
+ * its Expiration Time is issuedAt + the host's 5-minute freshness
+ * window. The host refuses a proof presented for any other action, a
+ * stale one, and an expired one, so proofs are made and cached PER
+ * ACTION here: one wallet signature per action per freshness window,
+ * never one proof for everything.
  */
 class ForumViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -92,18 +100,44 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         data class Refused(val verdict: String) : CatchUpState
     }
 
-    /** A made SIWS proof, held in memory for this process only. */
+    /** A made SIWS proof, held in memory for this process only.
+     *  B-6: [action] is the one action this proof authorises (the
+     *  Request ID it was signed with) and [expiresAtMs] is the
+     *  Expiration Time stamped in its message — a proof is never
+     *  presented for another action, nor after its time. */
     private data class SiwsProof(
         val wallet: String,
+        val action: String,
         val message: ByteArray,
         val signature: ByteArray,
-        val publicKey: ByteArray
+        val publicKey: ByteArray,
+        val expiresAtMs: Long
     )
 
-    private val _siwsProof = MutableStateFlow<SiwsProof?>(null)
+    /** Proofs are cached per action (B-6): the cache is keyed by the
+     *  action each proof names, so a cached proof can only ever be
+     *  picked up for its own action. */
+    private val _siwsProofs = MutableStateFlow<Map<String, SiwsProof>>(emptyMap())
+
+    /** Stop reusing a cached proof this long before its stamped
+     *  expiry: the host's freshness window is 5 minutes, and a proof
+     *  presented at its very edge races the host's clock. */
+    private val proofReuseMarginMs = 60_000L
 
     private fun proofJson(proof: SiwsProof): JSONObject =
         hostApi.siwsIdentity(proof.message, proof.signature, proof.publicKey)
+
+    /** The cached proof for [action] if it still matches the
+     *  signed-in wallet and is comfortably inside its stamped
+     *  lifetime — else null. Reads use this: they attach a proof
+     *  when a fresh one is already made, and never prompt for one. */
+    private fun cachedProof(action: String): SiwsProof? {
+        val proof = _siwsProofs.value[action] ?: return null
+        val sessionWallet = sessionStore.wallet
+        if (sessionWallet != null && proof.wallet != sessionWallet) return null
+        if (System.currentTimeMillis() >= proof.expiresAtMs - proofReuseMarginMs) return null
+        return proof
+    }
 
     private val _member = MutableStateFlow<Member?>(null)
     val member: StateFlow<Member?> = _member.asStateFlow()
@@ -225,14 +259,15 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
      * unfiltered — the views (All / Commercial / boards) filter it
      * client-side. The pin strip reads separately through
      * getPinSlots, so a board view never hides a live pin. A cached
-     * SIWS proof rides along so a verified prestige holder's payload
-     * includes the VIP board's threads (wrapper read release,
-     * M2_HOST_REPORT §4b).
+     * listForum-bound SIWS proof rides along when one is fresh
+     * (B-6: a read proof names its read action) so a verified
+     * prestige holder's payload includes the VIP board's threads
+     * (wrapper read release, M2_HOST_REPORT §4b).
      */
     fun loadForum() {
         viewModelScope.launch {
             _forumState.value = LoadState.Loading
-            val proof = _siwsProof.value
+            val proof = cachedProof("listForum")
             val result = hostApi.listForum(
                 wallet = sessionStore.wallet,
                 siwsIdentity = proof?.let { proofJson(it) }
@@ -304,41 +339,66 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadThread(threadId: Int) {
+    /**
+     * One thread read. A fresh cached getThread-bound proof rides
+     * along when one exists (B-6 read release, as on loadForum).
+     * When a [sender] is in hand and the plain read served no thread
+     * for a signed-in member, the thread may be a VIP-board thread
+     * the member is entitled to: make the getThread-bound proof —
+     * once per freshness window — and read once more. A declined
+     * signature or a second refusal leaves the first answer standing,
+     * verbatim.
+     */
+    fun loadThread(threadId: Int, sender: ActivityResultSender? = null) {
         val cacheKey = "thread_$threadId"
         viewModelScope.launch {
             _threadState.value = LoadState.Loading
             _threadRefusal.value = null
-            val proof = _siwsProof.value
-            val result = hostApi.getThread(
-                wallet = sessionStore.wallet ?: "",
-                threadId = threadId,
-                siwsIdentity = proof?.let { proofJson(it) }
-            )
-            when (result) {
-                is ApiResult.Ok -> {
-                    val detail = ThreadDetail.fromJson(result.value)
-                    if (detail != null) {
-                        cacheStore.put(cacheKey, result.value)
-                        _threadState.value = LoadState.Ready(detail)
-                    } else {
-                        _threadRefusal.value =
-                            result.value.optString("error").ifBlank { "This thread is unavailable." }
-                        _threadState.value = LoadState.Unreachable
-                    }
-                }
-                is ApiResult.Refused -> {
-                    _threadRefusal.value = result.verdict
+            var result = fetchThread(threadId, cachedProof("getThread"))
+            val served = (result as? ApiResult.Ok)?.value
+                ?.let { ThreadDetail.fromJson(it) } != null
+            if (!served && result !is ApiResult.Unreachable &&
+                sender != null && sessionStore.wallet != null &&
+                cachedProof("getThread") == null
+            ) {
+                val proof = ensureProof(sender, "getThread").getOrNull()
+                if (proof != null) result = fetchThread(threadId, proof)
+            }
+            applyThreadResult(cacheKey, result)
+        }
+    }
+
+    private suspend fun fetchThread(threadId: Int, proof: SiwsProof?): ApiResult<JSONObject> =
+        hostApi.getThread(
+            wallet = sessionStore.wallet ?: "",
+            threadId = threadId,
+            siwsIdentity = proof?.let { proofJson(it) }
+        )
+
+    private fun applyThreadResult(cacheKey: String, result: ApiResult<JSONObject>) {
+        when (result) {
+            is ApiResult.Ok -> {
+                val detail = ThreadDetail.fromJson(result.value)
+                if (detail != null) {
+                    cacheStore.put(cacheKey, result.value)
+                    _threadState.value = LoadState.Ready(detail)
+                } else {
+                    _threadRefusal.value =
+                        result.value.optString("error").ifBlank { "This thread is unavailable." }
                     _threadState.value = LoadState.Unreachable
                 }
-                ApiResult.Unreachable -> {
-                    val cached = cacheStore.get(cacheKey)
-                    val detail = cached?.let { ThreadDetail.fromJson(it) }
-                    _threadState.value = if (detail != null) {
-                        LoadState.Ready(detail, stale = true)
-                    } else {
-                        LoadState.Unreachable
-                    }
+            }
+            is ApiResult.Refused -> {
+                _threadRefusal.value = result.verdict
+                _threadState.value = LoadState.Unreachable
+            }
+            ApiResult.Unreachable -> {
+                val cached = cacheStore.get(cacheKey)
+                val detail = cached?.let { ThreadDetail.fromJson(it) }
+                _threadState.value = if (detail != null) {
+                    LoadState.Ready(detail, stale = true)
+                } else {
+                    LoadState.Unreachable
                 }
             }
         }
@@ -347,9 +407,11 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     // ---------- identity: proof making ----------
 
     /** Connect if needed and have the wallet sign a fresh canonical
-     *  SIWS message. The one proof-making path: sign-in and every
+     *  SIWS message bound to [action] (B-6: Request ID = the action
+     *  name, a fresh Issued At, and an Expiration Time one freshness
+     *  window out). The one proof-making path: sign-in and every
      *  gated action go through it. */
-    private suspend fun makeProof(sender: ActivityResultSender): Result<SiwsProof> {
+    private suspend fun makeProof(sender: ActivityResultSender, action: String): Result<SiwsProof> {
         val walletManager = app.walletManager
         val address: String = if (walletManager.isConnected) {
             walletManager.publicKeyBase58!!
@@ -363,7 +425,8 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         // Persist the MWA auth token for quiet reauthorization.
         sessionStore.authToken = walletManager.persistedAuthToken
 
-        val message = SiwsMessage.build(address)
+        val issuedAt = Instant.now()
+        val message = SiwsMessage.build(address, action, issuedAt.toString())
         val signatureResult = walletManager.signMessageRaw(sender, message)
         if (signatureResult.isFailure) return Result.failure(
             signatureResult.exceptionOrNull() ?: Exception("Wallet signing failed")
@@ -374,26 +437,39 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
             return Result.failure(Exception("Wallet returned an unreadable address"))
         }
         return Result.success(
-            SiwsProof(address, message, signatureResult.getOrThrow(), publicKey)
+            SiwsProof(
+                wallet = address,
+                action = action,
+                message = message,
+                signature = signatureResult.getOrThrow(),
+                publicKey = publicKey,
+                expiresAtMs = issuedAt.toEpochMilli() + SiwsMessage.PROOF_TTL_SECONDS * 1000
+            )
         )
     }
 
-    /** The cached proof if it still matches the signed-in wallet, else
-     *  a freshly made one. A proof for a different wallet than the
-     *  signed-in member is refused here, before any host call. */
-    private suspend fun ensureProof(sender: ActivityResultSender): Result<SiwsProof> {
+    /** The cached proof for [action] if it still matches the
+     *  signed-in wallet and is comfortably fresh, else a freshly
+     *  made one — a proof is only ever reused for the action it
+     *  names (B-6). A proof for a different wallet than the
+     *  signed-in member is refused here, before any host call; a
+     *  wallet switch voids every cached proof, since each one names
+     *  the wallet that signed it. */
+    private suspend fun ensureProof(sender: ActivityResultSender, action: String): Result<SiwsProof> {
+        cachedProof(action)?.let { return Result.success(it) }
         val sessionWallet = sessionStore.wallet
-        val cached = _siwsProof.value
-        if (cached != null && (sessionWallet == null || cached.wallet == sessionWallet)) {
-            return Result.success(cached)
-        }
-        val proof = makeProof(sender).getOrElse { return Result.failure(it) }
+        val proof = makeProof(sender, action).getOrElse { return Result.failure(it) }
         if (sessionWallet != null && proof.wallet != sessionWallet) {
             return Result.failure(
                 Exception("The connected wallet is not your signed-in wallet.")
             )
         }
-        _siwsProof.value = proof
+        val current = _siwsProofs.value
+        _siwsProofs.value = if (current.values.any { it.wallet != proof.wallet }) {
+            mapOf(action to proof)
+        } else {
+            current + (action to proof)
+        }
         return Result.success(proof)
     }
 
@@ -411,11 +487,11 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _signingIn.value = false
                 onDone(error)
             }
-            val proof = makeProof(sender).getOrElse {
+            val proof = makeProof(sender, "authenticateSiws").getOrElse {
                 done(it.message ?: "Wallet signing failed")
                 return@launch
             }
-            _siwsProof.value = proof
+            _siwsProofs.value = mapOf(proof.action to proof)
             when (val result = hostApi.authenticateSiws(
                 proof.wallet, proof.message, proof.signature, proof.publicKey
             )) {
@@ -440,7 +516,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             app.walletManager.disconnect(sender)
             sessionStore.clear()
-            _siwsProof.value = null
+            _siwsProofs.value = emptyMap()
             _member.value = null
             _hostMember.value = null
             _membershipChecked.value = false
@@ -453,15 +529,15 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Make (or reuse) the SIWS proof and reload the river with it
-     * attached — the VIP board's "verify it's you" action. A restored
-     * session holds no proof in memory; a verified holder's next read
-     * is what releases the board's threads. [onDone] receives null on
-     * success or the truthful error.
+     * Make (or reuse) the listForum-bound SIWS proof and reload the
+     * river with it attached — the VIP board's "verify it's you"
+     * action. A restored session holds no proof in memory; a verified
+     * holder's next read is what releases the board's threads.
+     * [onDone] receives null on success or the truthful error.
      */
     fun refreshWithProof(sender: ActivityResultSender, onDone: (String?) -> Unit) {
         viewModelScope.launch {
-            ensureProof(sender).fold(
+            ensureProof(sender, "listForum").fold(
                 onSuccess = {
                     loadForum()
                     onDone(null)
@@ -485,7 +561,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         if (sessionStore.wallet == null) return
         if (_catchUpState.value is CatchUpState.News) return
         viewModelScope.launch {
-            val proof = ensureProof(sender).getOrElse { return@launch }
+            val proof = ensureProof(sender, "getCatchUp").getOrElse { return@launch }
             when (val result = hostApi.getCatchUp(proof.wallet, proofJson(proof))) {
                 is ApiResult.Ok -> {
                     val catchUp = CatchUp.fromJson(result.value)
@@ -509,7 +585,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
      * after `through` and therefore still news next time — never
      * silently skipped (M2 host contract).
      */
-    fun advanceCatchUpAfterDisplay() {
+    fun advanceCatchUpAfterDisplay(sender: ActivityResultSender) {
         val news = _catchUpState.value as? CatchUpState.News ?: return
         val through = news.catchUp.through
         if (through <= catchUpAdvancedThrough) {
@@ -518,7 +594,10 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         }
         catchUpAdvancedThrough = through
         viewModelScope.launch {
-            val proof = _siwsProof.value ?: return@launch
+            // B-6: the advance carries its own advanceCatchUp-bound
+            // proof; if the member declines to sign, the state stays
+            // News and a later open retries the advance.
+            val proof = ensureProof(sender, "advanceCatchUp").getOrElse { return@launch }
             hostApi.advanceCatchUp(proof.wallet, through, proofJson(proof))
             _catchUpState.value = CatchUpState.NoNews
         }
@@ -560,22 +639,30 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun markAllNotificationsRead() {
+    fun markAllNotificationsRead(sender: ActivityResultSender) {
         val wallet = sessionStore.wallet ?: return
         viewModelScope.launch {
-            hostApi.markNotificationsRead(wallet)
+            // B-5/B-6: markNotificationsRead is a SIWS-overwrite
+            // action — the host requires a proof naming it and
+            // derives the acting wallet from the proof. Without one
+            // the host refuses and the read state silently stays
+            // unread server-side, so the proof is made first.
+            val proof = ensureProof(sender, "markNotificationsRead").getOrElse { return@launch }
+            hostApi.markNotificationsRead(wallet, null, proofJson(proof))
             loadInbox()
         }
     }
 
     /** Opening an entry marks it read server-side (the read state is
      *  the host's copy — it survives reinstall, per R10). Local state
-     *  updates optimistically to match. */
-    fun markNotificationRead(item: NotificationItem) {
+     *  updates optimistically to match. The write carries the
+     *  markNotificationsRead-bound proof, exactly as mark-all does. */
+    fun markNotificationRead(sender: ActivityResultSender, item: NotificationItem) {
         if (item.read) return
         val wallet = sessionStore.wallet ?: return
         viewModelScope.launch {
-            hostApi.markNotificationsRead(wallet, listOf(item.id))
+            val proof = ensureProof(sender, "markNotificationsRead").getOrElse { return@launch }
+            hostApi.markNotificationsRead(wallet, listOf(item.id), proofJson(proof))
             val current = _inboxState.value
             if (current is LoadState.Ready<*>) {
                 @Suppress("UNCHECKED_CAST")
@@ -687,7 +774,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
      *  is returned and the completion loop takes over (R3/R4). */
     private suspend fun payPaySession(
         sender: ActivityResultSender,
-        proof: SiwsProof,
+        wallet: String,
         session: PaySession
     ): Result<String> {
         session.payExpiresAt?.let { expiry ->
@@ -712,7 +799,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: Exception) {
             return Result.failure(Exception("The session's reference could not be read — nothing was sent."))
         }
-        return signPayment(sender, proof.wallet, session.id) { payer, blockhash ->
+        return signPayment(sender, wallet, session.id) { payer, blockhash ->
             PaymentTx.buildSessionPayment(payer, asset, destination, session.amountBase, reference, blockhash)
         }
     }
@@ -757,9 +844,14 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** One createThread/createReply dispatch against a session,
-     *  classified. Driven by the pending loop; never re-pays (R3). */
+     *  classified. Driven by the pending loop; never re-pays (R3).
+     *  B-6: the dispatch carries a proof naming the dispatched
+     *  action, ensured here at dispatch time (a cache hit whenever
+     *  the flow already made one); a proof that cannot be made
+     *  classifies Retry, so the loop keeps the paid flow parked and
+     *  resumable instead of dropping it. */
     private suspend fun postDispatchAttempt(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         sessionId: String,
         commercial: Boolean,
         categoryId: Int?,
@@ -767,6 +859,10 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         body: String,
         threadId: Int?
     ): PayOutcome {
+        val action = if (threadId != null) "createReply" else "createThread"
+        val proof = ensureProof(sender, action).getOrElse {
+            return PayOutcome.Retry(it.message ?: "Sign-in proof failed")
+        }
         val result = when {
             threadId != null -> hostApi.createReply(
                 proof.wallet, threadId, body, proofJson(proof), postSessionId = sessionId
@@ -820,13 +916,13 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onError(error)
             }
-            val proof = ensureProof(sender).getOrElse {
-                fail(it.message ?: "Sign-in proof failed")
-                return@launch
-            }
             if (commercial) {
                 if (isVipBoard) {
                     fail("Commercial threads can't run on the VIP board — the host refuses them there, so no session was started.")
+                    return@launch
+                }
+                val proof = ensureProof(sender, "createCommercialSession").getOrElse {
+                    fail(it.message ?: "Sign-in proof failed")
                     return@launch
                 }
                 when (val result = hostApi.createCommercialSession(proof.wallet, asset.code, proofJson(proof))) {
@@ -853,6 +949,10 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                     false -> onError("The VIP board is prestige-only — this wallet does not hold prestige, so nothing was charged.")
                     else -> onReady(ThreadPrep.SessionFree)
                 }
+                return@launch
+            }
+            val proof = ensureProof(sender, "createPostSession").getOrElse {
+                fail(it.message ?: "Sign-in proof failed")
                 return@launch
             }
             when (val result = hostApi.createPostSession(
@@ -896,7 +996,10 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the dispatch proof names createThread; ensuring
+            // it before any payment also keeps a proof failure from
+            // ever landing mid-flow, after money has moved.
+            val proof = ensureProof(sender, "createThread").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -920,7 +1023,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                     val session = prep.session
                     val kind = if (prep.commercial) "commercial" else "post"
                     onProgress("Opening your wallet to pay…")
-                    payPaySession(sender, proof, session).getOrElse {
+                    payPaySession(sender, proof.wallet, session).getOrElse {
                         done(it.message ?: "The payment was not sent.")
                         return@launch
                     }
@@ -937,7 +1040,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     onProgress("Payment sent — posting…")
                     when (val outcome = pendingLoop(onProgress) {
-                        postDispatchAttempt(proof, session.id, prep.commercial, categoryId, title, body, null)
+                        postDispatchAttempt(sender, session.id, prep.commercial, categoryId, title, body, null)
                     }) {
                         is PayOutcome.Done -> {
                             unparkFlow(kind, session.id)
@@ -985,7 +1088,10 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the first attempt's proof names createReply, and
+            // ensuring it before anything else keeps a proof failure
+            // ahead of any payment, never after one.
+            val proof = ensureProof(sender, "createReply").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1017,9 +1123,13 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
             @Suppress("UNCHECKED_CAST")
             val detail = (_threadState.value as? LoadState.Ready<ThreadDetail>)?.value
             val audience = detail?.thread?.audience ?: "public"
+            val sessionProof = ensureProof(sender, "createPostSession").getOrElse {
+                done(it.message ?: "Sign-in proof failed")
+                return@launch
+            }
             val session = when (val priced = hostApi.createPostSession(
-                proof.wallet, kind = "reply", audience = audience,
-                asset = asset.code, siwsIdentity = proofJson(proof)
+                sessionProof.wallet, kind = "reply", audience = audience,
+                asset = asset.code, siwsIdentity = proofJson(sessionProof)
             )) {
                 is ApiResult.Ok -> when (val reply = PostSessionReply.fromJson(priced.value)) {
                     is PostSessionReply.Exempt -> {
@@ -1053,7 +1163,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             onProgress("Opening your wallet to pay…")
-            payPaySession(sender, proof, session).getOrElse {
+            payPaySession(sender, proof.wallet, session).getOrElse {
                 done(it.message ?: "The payment was not sent.")
                 return@launch
             }
@@ -1070,7 +1180,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
             )
             onProgress("Payment sent — posting your reply…")
             when (val outcome = pendingLoop(onProgress) {
-                postDispatchAttempt(proof, session.id, false, null, null, body, threadId)
+                postDispatchAttempt(sender, session.id, false, null, null, body, threadId)
             }) {
                 is PayOutcome.Done -> {
                     unparkFlow("reply", session.id)
@@ -1110,7 +1220,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onError(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            val proof = ensureProof(sender, "createJoinSession").getOrElse {
                 fail(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1139,12 +1249,19 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
      *  the shape): the host looks the payment up by the session's
      *  reference — no signature is presented. A forward-apply answer
      *  (the payment landed but does not cover the price, A10) is
-     *  terminal and surfaces in the host's own words. */
+     *  terminal and surfaces in the host's own words. B-6: the
+     *  attempt carries a proof naming the completion action, ensured
+     *  at attempt time; a proof that cannot be made classifies
+     *  Retry, keeping the paid flow parked and resumable. */
     private suspend fun byReferenceAttempt(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         sessionId: String,
         prestige: Boolean
     ): PayOutcome {
+        val action = if (prestige) "completePrestigeSession" else "completeJoinSession"
+        val proof = ensureProof(sender, action).getOrElse {
+            return PayOutcome.Retry(it.message ?: "Sign-in proof failed")
+        }
         val result = if (prestige) {
             hostApi.completePrestigeSession(proof.wallet, sessionId, proofJson(proof))
         } else {
@@ -1181,12 +1298,14 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the completion proof is ensured before the
+            // payment, so a proof failure can never land mid-flow.
+            val proof = ensureProof(sender, "completeJoinSession").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
             onProgress("Opening your wallet to pay…")
-            payPaySession(sender, proof, session).getOrElse {
+            payPaySession(sender, proof.wallet, session).getOrElse {
                 done(it.message ?: "The payment was not sent.")
                 return@launch
             }
@@ -1202,7 +1321,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
             )
             onProgress("Payment sent — activating your membership…")
             when (val outcome = pendingLoop(onProgress) {
-                byReferenceAttempt(proof, session.id, prestige = false)
+                byReferenceAttempt(sender, session.id, prestige = false)
             }) {
                 is PayOutcome.Done -> {
                     unparkFlow("join", session.id)
@@ -1227,7 +1346,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
      *  from the host (getPrestigeSession). */
     fun loadPrestigeStatus(sender: ActivityResultSender, onDone: (String?) -> Unit) {
         viewModelScope.launch {
-            val proof = ensureProof(sender).getOrElse {
+            val proof = ensureProof(sender, "getPrestigeSession").getOrElse {
                 onDone(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1260,7 +1379,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onError(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            val proof = ensureProof(sender, "createPrestigeSession").getOrElse {
                 fail(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1297,12 +1416,14 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the completion proof is ensured before the
+            // payment, so a proof failure can never land mid-flow.
+            val proof = ensureProof(sender, "completePrestigeSession").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
             onProgress("Opening your wallet to pay…")
-            payPaySession(sender, proof, session).getOrElse {
+            payPaySession(sender, proof.wallet, session).getOrElse {
                 done(it.message ?: "The payment was not sent.")
                 return@launch
             }
@@ -1318,7 +1439,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
             )
             onProgress("Payment sent — claiming your prestige…")
             when (val outcome = pendingLoop(onProgress) {
-                byReferenceAttempt(proof, session.id, prestige = true)
+                byReferenceAttempt(sender, session.id, prestige = true)
             }) {
                 is PayOutcome.Done -> {
                     unparkFlow("prestige", session.id)
@@ -1374,7 +1495,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onError(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            val proof = ensureProof(sender, "createTipCheckout").getOrElse {
                 fail(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1397,11 +1518,17 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** B-6: the attempt carries a proof naming completeTipCheckout,
+     *  ensured at attempt time; a proof that cannot be made
+     *  classifies Retry, keeping the paid checkout parked. */
     private suspend fun tipAttempt(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         checkoutId: String,
         signature: String
     ): PayOutcome {
+        val proof = ensureProof(sender, "completeTipCheckout").getOrElse {
+            return PayOutcome.Retry(it.message ?: "Sign-in proof failed")
+        }
         return when (val result = hostApi.completeTipCheckout(
             proof.wallet, checkoutId, signature, proofJson(proof)
         )) {
@@ -1445,7 +1572,9 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the completion proof is ensured before the tip
+            // is signed, so a proof failure can never land mid-flow.
+            val proof = ensureProof(sender, "completeTipCheckout").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1489,7 +1618,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
             )
             onProgress("Tip sent — confirming…")
             when (val outcome = pendingLoop(onProgress) {
-                tipAttempt(proof, checkout.checkoutId, signature)
+                tipAttempt(sender, checkout.checkoutId, signature)
             }) {
                 is PayOutcome.Done -> {
                     unparkFlow("tip", checkout.checkoutId)
@@ -1537,7 +1666,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            val proof = ensureProof(sender, "payOutstandingTipFee").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1588,7 +1717,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onError(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            val proof = ensureProof(sender, "createPaidPinCheckout").getOrElse {
                 fail(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1613,11 +1742,18 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class PinAttempt(val outcome: PayOutcome, val deferred: Boolean = false)
 
+    /** B-6: the attempt carries a proof naming
+     *  completePaidPinCheckout, ensured at attempt time; a proof
+     *  that cannot be made classifies Retry, keeping the paid
+     *  checkout parked. */
     private suspend fun pinAttempt(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         checkoutId: String,
         signature: String
     ): PinAttempt {
+        val proof = ensureProof(sender, "completePaidPinCheckout").getOrElse {
+            return PinAttempt(PayOutcome.Retry(it.message ?: "Sign-in proof failed"))
+        }
         return when (val result = hostApi.completePaidPinCheckout(
             proof.wallet, checkoutId, signature, proofJson(proof)
         )) {
@@ -1632,14 +1768,14 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun pinPendingLoop(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         checkoutId: String,
         signature: String,
         onProgress: (String) -> Unit
     ): PinAttempt {
         var last = PinAttempt(PayOutcome.Failed("No attempt was made."))
         repeat(15) { i ->
-            val attempt = pinAttempt(proof, checkoutId, signature)
+            val attempt = pinAttempt(sender, checkoutId, signature)
             last = attempt
             if (attempt.outcome !is PayOutcome.Retry) return attempt
             if (i < 14) {
@@ -1679,7 +1815,9 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error, deferred)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the completion proof is ensured before the
+            // payment, so a proof failure can never land mid-flow.
+            val proof = ensureProof(sender, "completePaidPinCheckout").getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1716,7 +1854,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
             onProgress("Payment sent — starting your pin…")
-            val attempt = pinPendingLoop(proof, checkout.checkoutId, signature, onProgress)
+            val attempt = pinPendingLoop(sender, checkout.checkoutId, signature, onProgress)
             when (val outcome = attempt.outcome) {
                 is PayOutcome.Done -> {
                     unparkFlow("pin", checkout.checkoutId)
@@ -1756,7 +1894,20 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 _paying.value = false
                 onDone(error)
             }
-            val proof = ensureProof(sender).getOrElse {
+            // B-6: the wallet check rides the proof for the flow's
+            // own first host action — the session read for session
+            // flows, the completion for the bundle checkouts (which
+            // have no read). The helpers below ensure each later
+            // action's proof themselves.
+            val gateAction = when (flow.kind) {
+                "commercial" -> "getCommercialSession"
+                "join" -> "getJoinSession"
+                "prestige" -> "getPrestigeSession"
+                "tip" -> "completeTipCheckout"
+                "pin" -> "completePaidPinCheckout"
+                else -> "getPostSession"
+            }
+            val proof = ensureProof(sender, gateAction).getOrElse {
                 done(it.message ?: "Sign-in proof failed")
                 return@launch
             }
@@ -1765,11 +1916,11 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val message = when (flow.kind) {
-                "post", "commercial", "reply" -> resumePostFlow(proof, flow, onProgress)
-                "join" -> resumeByReference(proof, flow, prestige = false, onProgress)
-                "prestige" -> resumeByReference(proof, flow, prestige = true, onProgress)
-                "tip" -> resumeTip(proof, flow, onProgress)
-                "pin" -> resumePin(proof, flow, onProgress)
+                "post", "commercial", "reply" -> resumePostFlow(sender, flow, onProgress)
+                "join" -> resumeByReference(sender, flow, prestige = false, onProgress)
+                "prestige" -> resumeByReference(sender, flow, prestige = true, onProgress)
+                "tip" -> resumeTip(sender, flow, onProgress)
+                "pin" -> resumePin(sender, flow, onProgress)
                 else -> "That parked payment can't be read by this build."
             }
             done(message)
@@ -1777,11 +1928,15 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun resumePostFlow(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         flow: ParkedFlow,
         onProgress: (String) -> Unit
     ): String? {
         val commercial = flow.kind == "commercial"
+        val readAction = if (commercial) "getCommercialSession" else "getPostSession"
+        val proof = ensureProof(sender, readAction).getOrElse {
+            return it.message ?: "Sign-in proof failed"
+        }
         val read = if (commercial) {
             hostApi.getCommercialSession(proof.wallet, flow.id, proofJson(proof))
         } else {
@@ -1809,7 +1964,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 "That payment was credited forward to your next paid action — there is nothing more to finish here."
             }
             else -> when (val outcome = pendingLoop(onProgress) {
-                postDispatchAttempt(proof, flow.id, commercial, flow.categoryId, flow.title, flow.body ?: "", flow.threadId)
+                postDispatchAttempt(sender, flow.id, commercial, flow.categoryId, flow.title, flow.body ?: "", flow.threadId)
             }) {
                 is PayOutcome.Done -> {
                     unparkFlow(flow.kind, flow.id)
@@ -1829,11 +1984,15 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun resumeByReference(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         flow: ParkedFlow,
         prestige: Boolean,
         onProgress: (String) -> Unit
     ): String? {
+        val readAction = if (prestige) "getPrestigeSession" else "getJoinSession"
+        val proof = ensureProof(sender, readAction).getOrElse {
+            return it.message ?: "Sign-in proof failed"
+        }
         val read = if (prestige) {
             hostApi.getPrestigeSession(proof.wallet, flow.id, proofJson(proof))
         } else {
@@ -1861,7 +2020,7 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 "That payment session expired before it completed, so it can't be finished. Any amount that did land is credited forward to your next paid action."
             }
             else -> when (val outcome = pendingLoop(onProgress) {
-                byReferenceAttempt(proof, flow.id, prestige)
+                byReferenceAttempt(sender, flow.id, prestige)
             }) {
                 is PayOutcome.Done -> {
                     unparkFlow(flow.kind, flow.id)
@@ -1881,14 +2040,14 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun resumeTip(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         flow: ParkedFlow,
         onProgress: (String) -> Unit
     ): String? {
         val signature = flow.signature ?: sessionStore.parkedSignature(flow.id)
             ?: return "No signature was parked for that tip — it was never sent, so there is nothing to complete. You can dismiss it from the list."
         return when (val outcome = pendingLoop(onProgress) {
-            tipAttempt(proof, flow.id, signature)
+            tipAttempt(sender, flow.id, signature)
         }) {
             is PayOutcome.Done -> {
                 unparkFlow("tip", flow.id)
@@ -1907,13 +2066,13 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun resumePin(
-        proof: SiwsProof,
+        sender: ActivityResultSender,
         flow: ParkedFlow,
         onProgress: (String) -> Unit
     ): String? {
         val signature = flow.signature ?: sessionStore.parkedSignature(flow.id)
             ?: return "No signature was parked for that pin — it was never sent, so there is nothing to complete. You can dismiss it from the list."
-        val attempt = pinPendingLoop(proof, flow.id, signature, onProgress)
+        val attempt = pinPendingLoop(sender, flow.id, signature, onProgress)
         return when (val outcome = attempt.outcome) {
             is PayOutcome.Done -> {
                 unparkFlow("pin", flow.id)

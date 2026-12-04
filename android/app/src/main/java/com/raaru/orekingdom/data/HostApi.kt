@@ -153,9 +153,17 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
     suspend fun listNotifications(wallet: String): ApiResult<JSONObject> =
         call("listNotifications", JSONObject().put("wallet", wallet))
 
-    /** Marks all (no ids) or the given ids read (actions.ts:852). */
-    suspend fun markNotificationsRead(wallet: String, ids: List<Int>? = null): ApiResult<JSONObject> {
-        val args = JSONObject().put("wallet", wallet)
+    /** Marks all (no ids) or the given ids read (actions.ts:852).
+     *  B-5: this is a SIWS-overwrite action — the wrapper requires
+     *  the proof, derives the acting wallet from it, and refuses a
+     *  mismatched wallet arg, so the proof rides exactly as on the
+     *  gated calls and is a required parameter here. */
+    suspend fun markNotificationsRead(
+        wallet: String,
+        ids: List<Int>? = null,
+        siwsIdentity: JSONObject
+    ): ApiResult<JSONObject> {
+        val args = JSONObject().put("wallet", wallet).put("siwsIdentity", siwsIdentity)
         ids?.let {
             val arr = JSONArray()
             it.forEach { id -> arr.put(id) }

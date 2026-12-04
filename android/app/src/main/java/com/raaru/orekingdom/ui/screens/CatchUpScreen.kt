@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.solana.mobilewalletadapter.clientlib.ActivityResultSender
 import com.raaru.orekingdom.data.shortDate
 import com.raaru.orekingdom.ui.ForumViewModel
 import com.raaru.orekingdom.ui.theme.OreAmber
@@ -52,7 +53,7 @@ import com.raaru.orekingdom.ui.theme.tnum
  * silently skipped. If there was no news, this screen never appears.
  */
 @Composable
-fun CatchUpScreen(navController: NavController, vm: ForumViewModel) {
+fun CatchUpScreen(navController: NavController, vm: ForumViewModel, sender: ActivityResultSender) {
     val catchUpState by vm.catchUpState.collectAsState()
     val news = (catchUpState as? ForumViewModel.CatchUpState.News)?.catchUp
 
@@ -60,7 +61,7 @@ fun CatchUpScreen(navController: NavController, vm: ForumViewModel) {
     // first composition of the news below, and the view model's
     // exactly-once guard makes a recomposition harmless.
     LaunchedEffect(news?.through) {
-        if (news != null) vm.advanceCatchUpAfterDisplay()
+        if (news != null) vm.advanceCatchUpAfterDisplay(sender)
     }
 
     Scaffold(topBar = { OreTopBar("Since your last visit", navController, showBack = true) }) { padding ->
