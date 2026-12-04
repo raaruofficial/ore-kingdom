@@ -14,8 +14,10 @@ import java.math.BigInteger
  * a field the flow needs, the model carries null and the flow halts
  * BEFORE signing with a truthful named state (see M3_CLIENT_REPORT).
  *
- * Shapes: staging wrapper server.ts (PaySessionRow / JoinSessionRow /
- * CommercialSessionRow) and bundle actions (tip / pin checkouts).
+ * Shapes: staging wrapper server.ts (PaySessionRow / PassSessionRow /
+ * CommercialSessionRow) and bundle actions (tip checkouts). Phase 3:
+ * the flat pin checkout is retired — pins are auctioned, and the
+ * auction state rides the getPinSlots / getPinAuction reads.
  */
 
 private fun jsonBaseUnits(o: JSONObject, key: String): BigInteger? {
@@ -65,7 +67,13 @@ data class PaySession(
     val consumeExpiresAt: Long?,
     val skrPrice: Int?,
     val prestigeClaimed: Boolean?,
-    val resultRef: String?
+    val resultRef: String?,
+    /** Pass sessions only (Phase 3): the product key and tier the
+     *  session buys, and the list price before any ORE discount —
+     *  [usdCents] is always the CHARGED price. */
+    val product: String? = null,
+    val tier: String? = null,
+    val listUsdCents: Int? = null
 ) {
     companion object {
         fun fromJson(o: JSONObject): PaySession? {
@@ -84,29 +92,11 @@ data class PaySession(
                 consumeExpiresAt = if (o.has("consumeExpiresAt") && !o.isNull("consumeExpiresAt")) o.optLong("consumeExpiresAt") else null,
                 skrPrice = if (o.has("skrPrice") && !o.isNull("skrPrice")) o.optInt("skrPrice") else null,
                 prestigeClaimed = if (o.has("prestige") && !o.isNull("prestige")) o.optBoolean("prestige") else null,
-                resultRef = optString(o, "resultRef")
+                resultRef = optString(o, "resultRef"),
+                product = optString(o, "product"),
+                tier = optString(o, "tier"),
+                listUsdCents = if (o.has("listUsdCents") && !o.isNull("listUsdCents")) o.optInt("listUsdCents") else null
             )
-        }
-    }
-}
-
-/** createPostSession answers either a session or an exemption (A12:
- *  a prestige holder's thread, a founder-audience post) — the exempt
- *  answer is a first-class result, never an error. */
-sealed interface PostSessionReply {
-    data class Exempt(val note: String?, val kind: String, val audience: String) : PostSessionReply
-    data class Session(val session: PaySession) : PostSessionReply
-
-    companion object {
-        fun fromJson(o: JSONObject): PostSessionReply? {
-            if (o.optBoolean("exempt", false)) {
-                return Exempt(
-                    note = optString(o, "note"),
-                    kind = o.optString("kind", ""),
-                    audience = o.optString("audience", "public")
-                )
-            }
-            return PaySession.fromJson(o)?.let { Session(it) }
         }
     }
 }
@@ -209,43 +199,91 @@ fun tipConfirmArmed(checkout: TipCheckout, sheetTotalBase: BigInteger): Boolean 
 }
 
 /**
- * A paid-pin checkout (bundle). [reference] is parsed tolerantly:
- * the handler generates the checkout's reference server-side, but
- * the current response schema does not serve it (see report) — the
- * purchase halts before signing until it is served, exactly like
- * the tip fee leg.
+ * The pin auction state (Phase 3), served by getPinAuction and
+ * embedded in the getPinSlots read: the ruled shape — 2 slots,
+ * 12-hour windows, the floor — plus the live top bid and whether
+ * settlement is open. Settlement is owner-open and NOT built: while
+ * [settlementOpen] is false, a winning bid is an unpaid award and
+ * the client offers no pin payment, because there is none to make.
  */
-data class PinCheckout(
-    val checkoutId: String,
-    val asset: AssetSpec,
-    val amountDisplay: String,
-    val amountBase: BigInteger,
-    val amountUsdCents: Int,
-    val hours: Int,
-    val destinationWallet: String,
-    val reference: String?
+data class PinAuction(
+    val floorUsdCents: Int,
+    val cap: Int,
+    val windowHours: Int,
+    val settlementOpen: Boolean,
+    val topBidUsdCents: Int?,
+    val standingBids: Int,
+    val yourBidUsdCents: Int?,
+    val yourBidThreadId: Int?
 ) {
-    val confirmable: Boolean get() = !reference.isNullOrEmpty()
-
     companion object {
-        fun fromJson(o: JSONObject): PinCheckout? {
-            val checkoutId = optString(o, "checkoutId") ?: return null
-            val asset = optString(o, "asset")?.let { Assets.byCode(it) } ?: return null
-            val display = optString(o, "amount") ?: return null
-            val base = try {
-                decimalToBaseUnits(display, asset.decimals)
-            } catch (e: Exception) {
-                return null
+        fun fromJson(o: JSONObject): PinAuction? {
+            if (!o.has("floorUsdCents")) return null
+            val your = o.optJSONObject("yourBid")
+            return PinAuction(
+                floorUsdCents = o.optInt("floorUsdCents", 0),
+                cap = o.optInt("cap", 0),
+                windowHours = o.optInt("windowHours", 12),
+                settlementOpen = o.optBoolean("settlementOpen", false),
+                topBidUsdCents = if (o.has("topBidUsdCents") && !o.isNull("topBidUsdCents")) o.optInt("topBidUsdCents") else null,
+                standingBids = o.optInt("standingBids", 0),
+                yourBidUsdCents = your?.let { if (it.has("bidUsdCents")) it.optInt("bidUsdCents") else null },
+                yourBidThreadId = your?.let { if (it.has("threadId")) it.optInt("threadId") else null }
+            )
+        }
+    }
+}
+
+/**
+ * One pass product as the getPassStatus read serves it (Phase 3):
+ * the ratified price, the ORE-discounted price, the period, and
+ * whether the tier is open. The Syndicate shell serves open=false —
+ * its contents are the owner's to rule, and the surface shows it
+ * closed rather than inventing contents.
+ */
+data class PassProduct(
+    val key: String,
+    val tier: String,
+    val usdCents: Int,
+    val oreUsdCents: Int,
+    val days: Int,
+    val open: Boolean
+)
+
+/** The caller's pass state (wrapper getPassStatus): the surface
+ *  renders pass state and prices ONLY from this read — no
+ *  client-side price table exists for passes. */
+data class PassStatus(
+    val member: Boolean,
+    val active: Boolean,
+    val tier: String?,
+    val expiresAt: Long?,
+    val prestige: Boolean,
+    val products: List<PassProduct>
+) {
+    companion object {
+        fun fromJson(o: JSONObject): PassStatus? {
+            val arr = o.optJSONArray("products") ?: return null
+            val products = ArrayList<PassProduct>()
+            for (i in 0 until arr.length()) {
+                val p = arr.optJSONObject(i) ?: continue
+                val key = optString(p, "key") ?: continue
+                products += PassProduct(
+                    key = key,
+                    tier = p.optString("tier", ""),
+                    usdCents = p.optInt("usdCents", 0),
+                    oreUsdCents = p.optInt("oreUsdCents", 0),
+                    days = p.optInt("days", 0),
+                    open = p.optBoolean("open", false)
+                )
             }
-            return PinCheckout(
-                checkoutId = checkoutId,
-                asset = asset,
-                amountDisplay = display,
-                amountBase = base,
-                amountUsdCents = o.optInt("amountUsdCents", 0),
-                hours = o.optInt("hours", 0),
-                destinationWallet = optString(o, "destinationWallet") ?: return null,
-                reference = optString(o, "referencePubkey", "reference")
+            return PassStatus(
+                member = o.optBoolean("member", false),
+                active = o.optBoolean("active", false),
+                tier = optString(o, "tier"),
+                expiresAt = if (o.has("expiresAt") && !o.isNull("expiresAt")) o.optLong("expiresAt") else null,
+                prestige = o.optBoolean("prestige", false),
+                products = products
             )
         }
     }
@@ -270,7 +308,8 @@ data class PinSlots(
     val cap: Int,
     val slots: List<ServedPinSlot>,
     val activeCount: Int,
-    val deferredCount: Int
+    val deferredCount: Int,
+    val auction: PinAuction? = null
 ) {
     companion object {
         fun fromJson(o: JSONObject): PinSlots? {
@@ -295,7 +334,8 @@ data class PinSlots(
                 cap = o.optInt("cap", slots.size),
                 slots = slots,
                 activeCount = o.optInt("activeCount", 0),
-                deferredCount = o.optInt("deferredCount", 0)
+                deferredCount = o.optInt("deferredCount", 0),
+                auction = o.optJSONObject("auction")?.let { PinAuction.fromJson(it) }
             )
         }
     }
@@ -309,7 +349,7 @@ data class PinSlots(
  * approval or a killed app never strands a paid action silently.
  */
 data class ParkedFlow(
-    val kind: String, // post | reply | commercial | join | prestige | tip | pin
+    val kind: String, // commercial | pass | prestige | tip
     val id: String,
     val wallet: String,
     val signature: String?,

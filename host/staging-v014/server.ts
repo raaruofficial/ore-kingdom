@@ -428,21 +428,27 @@ const SIWS_CLOCK_SKEW_MS = 60_000;    // tolerated issuer clock lead
 //   default; a proof for any other domain refuses, fail closed.
 //   m-2 — a NONCE is mandatory on every proof, and a proof presented
 //   for a one-shot value action is CONSUMED on first verified use: the
-//   same proof bytes can never authorise a second session creation,
-//   completion, or bid inside the freshness window. Consumption is
-//   scoped to the value set below on purpose — read proofs are the
-//   client's cached working set (B-6 design) and content writes
-//   (createThread/createReply) are not distinguishable from the
-//   legitimate cached-proof client by proof alone; they are bounded
-//   by the pass gate, the domain pin, the nonce, and the 5-minute
-//   freshness window instead.
+//   same proof bytes can never authorise a second sign-in, session
+//   creation, or bid inside the freshness window. Consumption is
+//   scoped to the set below on purpose:
+//     - CREATES and BIDS are consumed: a captured create proof could
+//       otherwise mint sessions (or move a bid) in the victim's name.
+//     - COMPLETIONS are not: a completion is bound to a named session
+//       the caller already created, verifies a reference/signature-
+//       bound payment, and is idempotent or claim-guarded (A7) — a
+//       replayed completion proof can only re-run the same
+//       completion for the same wallet, and the client's pending
+//       loop legitimately re-presents it while a payment finalizes.
+//     - READS are not: read proofs are the client's cached working
+//       set (B-6 design). Content writes (createThread/createReply)
+//       are not distinguishable from the legitimate cached-proof
+//       client by proof alone; they are bounded by the pass gate,
+//       the domain pin, the nonce, and the 5-minute window.
 const SIWS_EXPECTED_DOMAIN = process.env.OK_SIWS_DOMAIN ?? "orekingdom.137-184-143-128.sslip.io";
 const CONSUMED_PROOF_ACTIONS = new Set([
   "authenticateSiws",
-  "createPassSession", "completePassSession",
-  "createPrestigeSession", "completePrestigeSession",
-  "createCommercialSession",
-  "createTipCheckout", "completeTipCheckout", "payOutstandingTipFee",
+  "createPassSession", "createPrestigeSession",
+  "createCommercialSession", "createTipCheckout",
   "placePinBid",
 ]);
 const usedProofs = new Map<string, number>(); // signatureBase64 -> expiry ms

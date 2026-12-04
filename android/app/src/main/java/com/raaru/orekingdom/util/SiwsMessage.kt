@@ -1,5 +1,6 @@
 package com.raaru.orekingdom.util
 
+import java.security.SecureRandom
 import java.time.Instant
 
 /**
@@ -17,10 +18,16 @@ import java.time.Instant
  *   ${domain} wants you to sign in with your Solana account:\n
  *   ${address}[\n\n${statement}][\n\nURI: ...\nVersion: ...\n...]
  *
- * There is no server challenge/nonce in this host's contract — sign-in
- * is single-shot (census §2): the client constructs the message, the
+ * There is no server challenge in this host's contract — sign-in is
+ * single-shot (census §2): the client constructs the message, the
  * wallet signs it via signMessage (WalletManager.signMessageRaw), and
  * the host verifies signature + binds the wallet to its .skr name.
+ * Phase 3 (destroy list m-1/m-2): the client mints a fresh random
+ * NONCE into every proof — the host pins the SIWS domain, refuses a
+ * proof with no nonce, and consumes proofs presented for one-shot
+ * value actions (session creates/completions, bids), so a captured
+ * proof cannot be replayed inside its freshness window. The nonce
+ * rides in its canonical position: after Chain ID, before Issued At.
  *
  * B-6 proof shape (Phase 3 audit; the wrapper's `requireSiwsIdentity`
  * enforces it fail-closed): every proof this client presents names the
@@ -53,18 +60,29 @@ object SiwsMessage {
         "Your forum name is your wallet. Everything you do here is " +
             "permanently linkable to your on-chain finances"
 
+    /** A fresh per-proof nonce: 16 random bytes, hex. Uniqueness is
+     *  what matters — the host requires a nonce's presence and keys
+     *  proof consumption on the signature, never on the nonce value. */
+    fun freshNonce(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     /**
      * The canonical message text. With [action] null this is the
      * legacy unbound shape (kept for the canonical pin tests); with an
      * action named, the B-6 fields ride in canonical order —
      * Expiration Time directly after Issued At, Request ID after it —
      * and [expirationTime] defaults to issuedAt + [PROOF_TTL_SECONDS].
+     * A [nonce], when present, rides after Chain ID, before Issued At.
      */
     fun buildText(
         address: String,
         action: String? = null,
         issuedAt: String = Instant.now().toString(),
-        expirationTime: String? = null
+        expirationTime: String? = null,
+        nonce: String? = null
     ): String {
         val message = StringBuilder()
         message.append("$DOMAIN wants you to sign in with your Solana account:\n")
@@ -73,9 +91,10 @@ object SiwsMessage {
         val fields = mutableListOf(
             "URI: $URI",
             "Version: $VERSION",
-            "Chain ID: $CHAIN_ID",
-            "Issued At: $issuedAt"
+            "Chain ID: $CHAIN_ID"
         )
+        if (nonce != null) fields.add("Nonce: $nonce")
+        fields.add("Issued At: $issuedAt")
         if (action != null) {
             val expiry = expirationTime
                 ?: Instant.parse(issuedAt).plusSeconds(PROOF_TTL_SECONDS).toString()
@@ -89,6 +108,8 @@ object SiwsMessage {
     fun build(
         address: String,
         action: String? = null,
-        issuedAt: String = Instant.now().toString()
-    ): ByteArray = buildText(address, action, issuedAt).toByteArray(Charsets.UTF_8)
+        issuedAt: String = Instant.now().toString(),
+        nonce: String? = null
+    ): ByteArray = buildText(address, action, issuedAt, nonce = nonce ?: freshNonce())
+        .toByteArray(Charsets.UTF_8)
 }

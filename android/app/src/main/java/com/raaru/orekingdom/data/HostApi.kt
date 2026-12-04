@@ -22,8 +22,10 @@ import java.util.UUID
  * is the SIWS proof itself, and reads take the wallet as an arg).
  *
  * Action arg shapes are re-derived from the bundle source of record
- * (the-claim-build/server/src/actions.ts), per the M0 census — they are
- * NOT Citadel's shapes.
+ * (bundle-src actions.ts), per the M0 census — they are NOT Citadel's
+ * shapes. Phase 3 (2026-12-03): the pass sessions, the pin auction,
+ * and the pass status read are wrapper-native shapes from
+ * host/staging-v014/server.ts.
  */
 sealed interface ApiResult<out T> {
     data class Ok<T>(val value: T) : ApiResult<T>
@@ -234,13 +236,12 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
      * acting wallet from the proof). The result rides in {data} as
      * {ok, id?, error?} — callers must read the ok flag.
      *
-     * M3: the paid path attaches exactly one session id — a
-     * [postSessionId] (the thread fee) or a [commercialSessionId]
-     * (the $50 commercial thread), never both (the host refuses the
-     * pair). The wrapper consumes the id in its gate pre-dispatch and
-     * strips it before the bundle call. A prestige holder's thread and
-     * a VIP-board thread pass the gate session-free by the wrapper's
-     * own status read, so those callers attach nothing.
+     * Phase 3: posting itself is UNPRICED — the wrapper's post gate
+     * checks the caller's pass (active pass or Prestige) and nothing
+     * else. The one paid compose path is the commercial thread,
+     * which attaches its [commercialSessionId]; the wrapper consumes
+     * the id in its gate pre-dispatch and strips it before the
+     * bundle call.
      */
     suspend fun createThread(
         wallet: String,
@@ -248,7 +249,6 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
         title: String,
         body: String,
         siwsIdentity: JSONObject,
-        postSessionId: String? = null,
         commercialSessionId: String? = null
     ): ApiResult<JSONObject> {
         val args = JSONObject()
@@ -258,28 +258,25 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
             .put("body", body)
             .put("audience", "public")
             .put("siwsIdentity", siwsIdentity)
-        postSessionId?.let { args.put("postSessionId", it) }
         commercialSessionId?.let { args.put("commercialSessionId", it) }
         return call("createThread", args)
     }
 
     /** Composer — createReply (bundle actions.ts:789), same gate
-     *  discipline as createThread; M3 attaches [postSessionId] when
-     *  the host's gate charges for the reply. {data} carries
-     *  {ok, error?}. */
+     *  discipline as createThread: membership + an active pass,
+     *  checked wrapper-side; replies are never priced. {data}
+     *  carries {ok, error?}. */
     suspend fun createReply(
         wallet: String,
         threadId: Int,
         body: String,
-        siwsIdentity: JSONObject,
-        postSessionId: String? = null
+        siwsIdentity: JSONObject
     ): ApiResult<JSONObject> {
         val args = JSONObject()
             .put("wallet", wallet)
             .put("threadId", threadId)
             .put("body", body)
             .put("siwsIdentity", siwsIdentity)
-        postSessionId?.let { args.put("postSessionId", it) }
         return call("createReply", args)
     }
 
@@ -293,77 +290,65 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
     // MUST read (R6): forward-apply and pending states are HTTP-200
     // {ok:false} answers, not transport errors.
 
-    /** Post fee session (wrapper-native createPostSession). Answers
-     *  either a session row or {exempt:true, note} — see
-     *  [PostSessionReply]. */
-    suspend fun createPostSession(
+    /** Pass session (wrapper-native createPassSession, Phase 3):
+     *  the membership door — a time-boxed pass at the ratified price
+     *  (Member $7/wk or $20/mo, Operator $49/wk or $99/mo; the
+     *  Syndicate shell refuses host-side until its contents are
+     *  ruled). The session itself serves the price: [product] names
+     *  the pass, [asset] the payment asset (ORE pays 30% off, applied
+     *  by the host at quote time). A first completed pass purchase
+     *  creates the member record — there is no separate join. */
+    suspend fun createPassSession(
         wallet: String,
-        kind: String,
-        audience: String,
+        product: String,
         asset: String?,
-        siwsIdentity: JSONObject
-    ): ApiResult<JSONObject> {
-        val args = JSONObject()
-            .put("wallet", wallet)
-            .put("kind", kind)
-            .put("audience", audience)
-            .put("siwsIdentity", siwsIdentity)
-        asset?.let { args.put("asset", it) }
-        return call("createPostSession", args)
-    }
-
-    /** The session read behind resume-after-abandon (R4). */
-    suspend fun getPostSession(
-        wallet: String,
-        sessionId: String?,
-        siwsIdentity: JSONObject
-    ): ApiResult<JSONObject> {
-        val args = JSONObject().put("wallet", wallet).put("siwsIdentity", siwsIdentity)
-        sessionId?.let { args.put("sessionId", it) }
-        return call("getPostSession", args)
-    }
-
-    /** The join gate session (wrapper-native createJoinSession): the
-     *  single priced door into membership — 5,000 SKR, the price of
-     *  record, served by the session itself. */
-    suspend fun createJoinSession(
-        wallet: String,
         displayName: String?,
         skrName: String?,
         siwsIdentity: JSONObject
     ): ApiResult<JSONObject> {
-        val args = JSONObject().put("wallet", wallet).put("siwsIdentity", siwsIdentity)
+        val args = JSONObject()
+            .put("wallet", wallet)
+            .put("product", product)
+            .put("siwsIdentity", siwsIdentity)
+        asset?.let { args.put("asset", it) }
         displayName?.takeIf { it.isNotBlank() }?.let { args.put("displayName", it) }
         skrName?.takeIf { it.isNotBlank() }?.let { args.put("skrName", it) }
-        return call("createJoinSession", args)
+        return call("createPassSession", args)
     }
 
-    /** Join completion verifies BY REFERENCE (no signature is
+    /** Pass completion verifies BY REFERENCE (no signature is
      *  presented): the host looks up the finalized transfer carrying
      *  the session's reference. {data} may be {ok:false,
      *  forwardApplied:true} — read the flags. */
-    suspend fun completeJoinSession(
+    suspend fun completePassSession(
         wallet: String,
         sessionId: String,
         siwsIdentity: JSONObject
     ): ApiResult<JSONObject> =
         call(
-            "completeJoinSession",
+            "completePassSession",
             JSONObject()
                 .put("wallet", wallet)
                 .put("sessionId", sessionId)
                 .put("siwsIdentity", siwsIdentity)
         )
 
-    suspend fun getJoinSession(
+    suspend fun getPassSession(
         wallet: String,
         sessionId: String?,
         siwsIdentity: JSONObject
     ): ApiResult<JSONObject> {
         val args = JSONObject().put("wallet", wallet).put("siwsIdentity", siwsIdentity)
         sessionId?.let { args.put("sessionId", it) }
-        return call("getJoinSession", args)
+        return call("getPassSession", args)
     }
+
+    /** The pass status read (wrapper-native getPassStatus, ungated):
+     *  the caller's pass state AND the product table — the client's
+     *  single source for pass prices (Phase 3: no client-side price
+     *  table for passes, ever). */
+    suspend fun getPassStatus(wallet: String): ApiResult<JSONObject> =
+        call("getPassStatus", JSONObject().put("wallet", wallet))
 
     /** Prestige (wrapper-native): 10,000 SKR one-time, 100 places. */
     suspend fun createPrestigeSession(
@@ -400,8 +385,9 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
         return call("getPrestigeSession", args)
     }
 
-    /** Commercial thread session (wrapper-native): $50 flat instead
-     *  of the thread fee, labeled commercial on reads. */
+    /** Commercial thread session (wrapper-native): $25 flat, labeled
+     *  commercial on reads. Paying in ORE takes 30% off, applied by
+     *  the host at quote time; the session serves the charged price. */
     suspend fun createCommercialSession(
         wallet: String,
         asset: String?,
@@ -481,41 +467,37 @@ class HostApi(private val baseUrl: String = BuildConfig.HOST_URL) {
                 .put("siwsIdentity", siwsIdentity)
         )
 
-    /** Paid pin checkout (bundle createPaidPinCheckout, SIWS-gated):
-     *  own threads only, asset SOL | ORE. Refused at create when both
-     *  slots are spoken for — nothing is charged. */
-    suspend fun createPaidPinCheckout(
+    /** Pin auction bid (wrapper-native placePinBid, Phase 3): pins
+     *  are AUCTIONED — 2 slots, 12-hour windows, a $50 floor (ruled
+     *  2026-12-03). A bid stands on the caller's OWN thread and needs
+     *  an active pass. The answer is the auction state (see
+     *  [getPinAuction]). Settlement is not open: a winning bid is an
+     *  unpaid award until the owner rules settlement — the client
+     *  never presents a pin payment, because there is none. */
+    suspend fun placePinBid(
         wallet: String,
         threadId: Int,
-        asset: String,
+        bidUsdCents: Int,
         siwsIdentity: JSONObject
     ): ApiResult<JSONObject> =
         call(
-            "createPaidPinCheckout",
+            "placePinBid",
             JSONObject()
                 .put("wallet", wallet)
                 .put("threadId", threadId)
-                .put("asset", asset)
+                .put("bidUsdCents", bidUsdCents)
                 .put("siwsIdentity", siwsIdentity)
         )
 
-    /** Pin completion presents the payment signature; the wrapper may
-     *  answer {pinDeferred:true} when both slots filled between
-     *  create and completion — the pin activates when a slot frees. */
-    suspend fun completePaidPinCheckout(
-        wallet: String,
-        checkoutId: String,
-        signature: String,
-        siwsIdentity: JSONObject
-    ): ApiResult<JSONObject> =
-        call(
-            "completePaidPinCheckout",
-            JSONObject()
-                .put("wallet", wallet)
-                .put("checkoutId", checkoutId)
-                .put("signature", signature)
-                .put("siwsIdentity", siwsIdentity)
-        )
+    /** The auction state read (wrapper-native getPinAuction,
+     *  ungated): floor, top bid, standing bid count, the caller's
+     *  own standing bid, recent awards, and settlementOpen — always
+     *  false until settlement is ruled and built. */
+    suspend fun getPinAuction(wallet: String? = null): ApiResult<JSONObject> {
+        val args = JSONObject()
+        wallet?.let { args.put("wallet", it) }
+        return call("getPinAuction", args)
+    }
 
     /** The spotlight's slot-state read (wrapper-native getPinSlots):
      *  cap, per-slot filled/vacant state, deferred count. Ungated —

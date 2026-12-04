@@ -49,14 +49,13 @@ import com.raaru.orekingdom.util.formatAssetAmount
 import com.solana.mobilewalletadapter.clientlib.ActivityResultSender
 
 /**
- * Prestige (the overhaul's only paid status): 10,000 SKR one-time,
- * at most 100 of the kingdom's 1,000 members — badges, permanent
- * thread-fee exemption, and the VIP board. The host serves the
- * caller's holder flag and refuses the 101st claim by name; it does
- * not serve a claimed-count, so this surface shows the cap without a
- * count and never invents one. The purchase is the same session
- * discipline as the join: quote, one transfer, completion by
- * reference through the pending loop.
+ * Prestige (the lifetime pass): 10,000 SKR one-time, 100 places —
+ * posting for life with no time-boxed pass, and the VIP board. The
+ * host serves the caller's holder flag and refuses the 101st claim
+ * by name; it does not serve a claimed-count, so this surface shows
+ * the cap without a count and never invents one. The purchase is
+ * the same session discipline as the pass: quote, one transfer,
+ * completion by reference through the pending loop.
  */
 @Composable
 fun PrestigeScreen(navController: NavController, vm: ForumViewModel, sender: ActivityResultSender) {
@@ -119,9 +118,9 @@ fun PrestigeScreen(navController: NavController, vm: ForumViewModel, sender: Act
             PrestigePerks()
             Spacer(Modifier.height(8.dp))
             Text(
-                "At most 100 of the kingdom's 1,000 members can hold it — when the " +
-                    "100th place is claimed, prestige closes. The host does not publish " +
-                    "a live count, so none is shown here.",
+                "Only 100 places exist — when the 100th place is claimed, " +
+                    "prestige closes. The host does not publish a live count, " +
+                    "so none is shown here.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -238,7 +237,7 @@ private fun PrestigePerks() {
     Column {
         GemPerkLine("The prestige badge on everything you post")
         Spacer(Modifier.height(6.dp))
-        GemPerkLine("A permanent exemption from the thread fee")
+        GemPerkLine("Posting for life — the lifetime pass, no renewals")
         Spacer(Modifier.height(6.dp))
         GemPerkLine("The VIP board — readable and postable by holders only")
     }

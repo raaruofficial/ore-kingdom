@@ -68,6 +68,35 @@ class SiwsMessageTest {
     }
 
     @Test
+    fun nonceRidesInCanonicalPosition() {
+        // Phase 3 (m-2): the nonce sits after Chain ID and before
+        // Issued At — the position the host's canonical
+        // re-serialization derives. Any other position fails the
+        // host's byte-equality check.
+        val text = SiwsMessage.buildText(
+            address = "FRShnxX7exampleaddress1111111111111111111",
+            action = "createThread",
+            issuedAt = "2026-11-02T00:00:00Z",
+            expirationTime = "2026-11-02T00:05:00Z",
+            nonce = "abc123nonce"
+        )
+        assertTrue(text.contains("Chain ID: mainnet\nNonce: abc123nonce\nIssued At: 2026-11-02T00:00:00Z\n"))
+    }
+
+    @Test
+    fun builtProofsCarryFreshNonces() {
+        // The default build (what the ViewModel signs) always carries
+        // a nonce, and two builds never share one — a consumed proof
+        // can therefore never shadow the next proof for the action.
+        val a = String(SiwsMessage.build("FRShnxX7exampleaddress1111111111111111111", "createThread"), Charsets.UTF_8)
+        val b = String(SiwsMessage.build("FRShnxX7exampleaddress1111111111111111111", "createThread"), Charsets.UTF_8)
+        val nonceA = a.substringAfter("Nonce: ").substringBefore("\n")
+        val nonceB = b.substringAfter("Nonce: ").substringBefore("\n")
+        assertTrue(nonceA.isNotEmpty() && nonceB.isNotEmpty())
+        assertTrue(nonceA != nonceB)
+    }
+
+    @Test
     fun boundProofExpiryDefaultsToTheFreshnessWindow() {
         // No explicit expiry: the builder stamps issuedAt + the host's
         // 5-minute freshness window, so the proof's expiry and its

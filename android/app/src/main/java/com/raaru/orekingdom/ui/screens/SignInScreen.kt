@@ -69,6 +69,7 @@ fun SignInScreen(navController: NavController, vm: ForumViewModel, sender: Activ
     val member by vm.member.collectAsState()
     val signingIn by vm.signingIn.collectAsState()
     val hostMember by vm.hostMember.collectAsState()
+    val passStatus by vm.passStatus.collectAsState()
     val membershipChecked by vm.membershipChecked.collectAsState()
     val prestigeHolder by vm.isPrestigeHolder.collectAsState()
     var error by remember { mutableStateOf<String?>(null) }
@@ -153,8 +154,8 @@ fun SignInScreen(navController: NavController, vm: ForumViewModel, sender: Activ
                 Spacer(Modifier.height(12.dp))
                 if (membershipChecked && hostMember == null) {
                     // R1: signed in, but the host has no member record
-                    // for this wallet — the join gate's offer. Reading
-                    // stays open either way; taking part needs the join.
+                    // for this wallet — the pass offer. Reading stays
+                    // open either way; taking part needs a pass.
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer
@@ -173,20 +174,51 @@ fun SignInScreen(navController: NavController, vm: ForumViewModel, sender: Activ
                             Spacer(Modifier.height(6.dp))
                             Text(
                                 "Reading is open to everyone. Posting, tipping and " +
-                                    "pinning are for members — membership is one " +
-                                    "payment of 5,000 SKR.",
+                                    "pin bidding are for members — membership is a " +
+                                    "pass: Member or Operator, by the week or the " +
+                                    "month, priced on the pass screen by the host.",
                                 style = MaterialTheme.typography.bodyMedium
                             )
                             Spacer(Modifier.height(12.dp))
                             Button(
-                                onClick = { navController.navigate("join") },
+                                onClick = { navController.navigate("pass") },
                                 modifier = Modifier.fillMaxWidth()
-                            ) { Text("Join the kingdom — 5,000 SKR") }
+                            ) { Text("See passes & join") }
                         }
                     }
                     Spacer(Modifier.height(12.dp))
                 }
                 if (hostMember != null) {
+                    // Phase 3: the member's pass state, from the host's
+                    // getPassStatus read — active (with its end), or
+                    // lapsed (read-only until renewed). Prestige reads
+                    // as the lifetime pass it is.
+                    val status = passStatus
+                    if (status != null) {
+                        Text(
+                            when {
+                                status.prestige -> "Prestige — your lifetime pass is active."
+                                status.active ->
+                                    "Pass active — ${status.tier ?: "member"}, until " +
+                                        formatEpochMs(status.expiresAt) + "."
+                                else ->
+                                    "Your pass has lapsed — reading stays open; " +
+                                        "posting needs an active pass."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        if (!status.prestige) {
+                            OutlinedButton(
+                                onClick = { navController.navigate("pass") },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (status.active) "Extend or upgrade your pass" else "Renew your pass")
+                            }
+                            Spacer(Modifier.height(12.dp))
+                        }
+                    }
                     OutlinedButton(
                         onClick = { navController.navigate("prestige") },
                         modifier = Modifier.fillMaxWidth(),

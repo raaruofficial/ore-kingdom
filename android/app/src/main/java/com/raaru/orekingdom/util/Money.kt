@@ -33,13 +33,13 @@ object Assets {
     val USDC = AssetSpec("USDC", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", 6, lamports = false)
 
     /** The full payment menu the wrapper-native sessions quote in
-     *  (post / commercial checkouts). */
+     *  (pass / commercial sessions). */
     val MENU: List<AssetSpec> = listOf(SKR, ORE, SOL, USDC)
 
-    /** The bundle checkouts' menu: createTipCheckout /
-     *  createPaidPinCheckout take the bundle's assetSchema, which is
-     *  exactly SOL | ORE (bundle actions.ts:11) — the client offers
-     *  what the host can accept, nothing wider. */
+    /** The bundle checkouts' menu: createTipCheckout takes the
+     *  bundle's assetSchema, which is exactly SOL | ORE (bundle
+     *  actions.ts:11) — the client offers what the host can accept,
+     *  nothing wider. */
     val BUNDLE_MENU: List<AssetSpec> = listOf(SOL, ORE)
 
     fun byCode(code: String): AssetSpec? = MENU.firstOrNull { it.code == code }

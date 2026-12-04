@@ -416,8 +416,8 @@ sealed interface PinSlotUi {
 /**
  * The pin spotlight (pin spec): the live pin slots rotate through this
  * one position above the River with equal exposure; a vacant slot is
- * the house availability ad — spot, $250 / 12 hours, and the take-it
- * action, which opens the pin purchase (M3). An empty slot list
+ * the house availability ad — the auction, and the bid action, which
+ * opens the pin auction screen (Phase 3). An empty slot list
  * renders nothing; otherwise the served getPinSlots list carries the
  * ruled capacity.
  *
@@ -526,27 +526,12 @@ fun PinSpotlight(
                         }
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Pin your thread at the top of the kingdom —",
+                            "Pin spots are won at auction — the top bid takes " +
+                                "the spot for 12 hours.",
                             style = MaterialTheme.typography.bodyMedium
                         )
-                        Spacer(Modifier.height(4.dp))
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                "$250",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = OreAmber,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                "for 12 hours.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(bottom = 2.dp)
-                            )
-                        }
                         Spacer(Modifier.height(10.dp))
-                        Button(onClick = onTakeSpot) { Text("Take this spot") }
+                        Button(onClick = onTakeSpot) { Text("Bid for this spot") }
                     }
                 }
             }

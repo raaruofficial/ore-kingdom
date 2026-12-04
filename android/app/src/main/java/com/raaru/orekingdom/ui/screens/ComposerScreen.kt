@@ -59,21 +59,21 @@ import com.raaru.orekingdom.util.formatUsdCents
 import com.solana.mobilewalletadapter.clientlib.ActivityResultSender
 
 /**
- * The thread composer (M3): board, title, body — then the paid path.
- * Continue resolves what the thread costs BEFORE anything is signed:
- * createPostSession answers a priced quote or an exemption (a prestige
- * holder's thread is exempt — the composer shows "Prestige — no thread
- * fee" and posts without a payment); the commercial toggle takes the
- * $50 commercial session instead of the thread fee and the thread is
- * labeled commercial; the VIP board never takes a payment session
- * (holders post session-free; a non-holder is refused before any
- * session exists, so no payment can be stranded against it).
+ * The thread composer: board, title, body — then the post path.
+ * Posting itself is UNPRICED (Phase 3): an ordinary thread posts on
+ * the member's active pass, and Continue resolves that directly —
+ * the wrapper's gate enforces the pass at dispatch, in its own
+ * words. The one paid path left is the commercial toggle: a $25
+ * commercial session, labeled commercial on the board. The VIP
+ * board never takes a payment session (holders post session-free;
+ * a non-holder is refused before any session exists).
  *
- * The quote card carries the served price of record (USD), the exact
- * asset amount (ORE in ORE and grams), the Relay destination and the
- * pay window, with the R5 disclosures above the Pay button. Editing
- * the draft, the board, or the kind after a quote discards the quote —
- * Continue re-quotes fresh, never a silent re-price (R6).
+ * The commercial quote card carries the served price of record
+ * (USD), the exact asset amount (ORE in ORE and grams), the Relay
+ * destination and the pay window, with the R5 disclosures above the
+ * Pay button. Editing the draft, the board, or the kind after a
+ * quote discards the quote — Continue re-quotes fresh, never a
+ * silent re-price (R6).
  *
  * [preselectCategoryId] 0 = no preselection (first board); the River
  * passes the current board view's id when there is one.
@@ -225,7 +225,7 @@ fun ComposerScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Commercial thread", style = MaterialTheme.typography.labelLarge)
                             Text(
-                                "$50 flat instead of the thread fee — labeled COMMERCIAL on the board.",
+                                "$25 flat — labeled COMMERCIAL on the board. (Paying in ORE takes 30% off.)",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -280,32 +280,25 @@ fun ComposerScreen(
 
             val currentPrep = prep
             if (currentPrep == null) {
-                if (!isVipBoard) {
+                if (!isVipBoard && commercial) {
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        if (commercial) "Pay the commercial fee in" else "Pay the thread fee in",
+                        "Pay the commercial fee in",
                         style = MaterialTheme.typography.labelLarge
                     )
                     Spacer(Modifier.height(4.dp))
                     AssetPicker(assets = Assets.MENU, selected = asset, enabled = !paying) {
                         asset = it
                     }
-                    if (callerPrestige == true && !commercial) {
-                        Spacer(Modifier.height(8.dp))
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = OreGemDim),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                "Prestige — no thread fee: Continue confirms your exemption " +
-                                    "with the host; you won't be charged.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = OreGem,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
-                    }
+                }
+                if (!isVipBoard && !commercial) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Posting is included with your pass — no fee, no payment. " +
+                            "If your pass has lapsed, the host will say so when you post.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 if (error != null) {
                     Spacer(Modifier.height(12.dp))
@@ -338,25 +331,16 @@ fun ComposerScreen(
                 Spacer(Modifier.height(16.dp))
                 when (val p = currentPrep) {
                     null -> Unit // unreachable: this branch renders only with a prep in hand
-                    is ForumViewModel.ThreadPrep.Exempt -> {
-                        OrePlaque {
-                            Text(
-                                p.note ?: "No payment is needed for this post.",
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                        }
-                        Spacer(Modifier.height(16.dp))
-                        Button(
-                            onClick = { execute(p) },
-                            enabled = !paying,
-                            modifier = Modifier.fillMaxWidth()
-                        ) { Text(if (paying) "Posting…" else "Post thread — no fee") }
-                    }
                     ForumViewModel.ThreadPrep.SessionFree -> {
                         OrePlaque {
                             Text(
-                                "VIP board — as a prestige holder you post here with " +
-                                    "no payment session and no fee.",
+                                if (isVipBoard) {
+                                    "VIP board — as a prestige holder you post here on " +
+                                        "your lifetime pass, with no payment session."
+                                } else {
+                                    "No payment for this post — posting is included " +
+                                        "with an active pass."
+                                },
                                 style = MaterialTheme.typography.bodyLarge
                             )
                         }
@@ -371,11 +355,7 @@ fun ComposerScreen(
                         val s = p.session
                         OrePlaque {
                                 Text(
-                                    if (p.commercial) {
-                                        "YOUR COMMERCIAL QUOTE"
-                                    } else {
-                                        "YOUR THREAD-FEE QUOTE"
-                                    },
+                                    "YOUR COMMERCIAL QUOTE",
                                     style = MaterialTheme.typography.labelCaps,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -387,8 +367,11 @@ fun ComposerScreen(
                                     color = OreAmber
                                 )
                                 Spacer(Modifier.height(8.dp))
+                                s.listUsdCents?.let { list ->
+                                    QuoteRow("Commercial price", formatUsdCents(list))
+                                }
                                 QuoteRow(
-                                    "Price",
+                                    if (s.asset == Assets.ORE) "You pay (30% off in ORE)" else "Price",
                                     s.usdCents?.let { formatUsdCents(it) } ?: "—"
                                 )
                                 QuoteRow(
@@ -404,14 +387,12 @@ fun ComposerScreen(
                                     "The Relay, the kingdom treasury (${shortWallet(s.destination)})"
                                 )
                                 QuoteRow("Pay by", formatEpochMs(s.payExpiresAt))
-                                if (p.commercial) {
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        "This thread is labeled COMMERCIAL on the board.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "This thread is labeled COMMERCIAL on the board.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                         }
                         Spacer(Modifier.height(12.dp))
                         PaymentDisclosures(forPost = true)
@@ -425,9 +406,7 @@ fun ComposerScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                if (paying) "Working…" else {
-                                    if (p.commercial) "Pay & post commercial thread" else "Pay & post"
-                                }
+                                if (paying) "Working…" else "Pay & post commercial thread"
                             )
                         }
                     }

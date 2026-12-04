@@ -24,7 +24,7 @@ import com.raaru.orekingdom.ui.ForumViewModel
 import com.raaru.orekingdom.ui.screens.CatchUpScreen
 import com.raaru.orekingdom.ui.screens.ComposerScreen
 import com.raaru.orekingdom.ui.screens.InboxScreen
-import com.raaru.orekingdom.ui.screens.JoinScreen
+import com.raaru.orekingdom.ui.screens.PassScreen
 import com.raaru.orekingdom.ui.screens.PinBuyScreen
 import com.raaru.orekingdom.ui.screens.PrestigeScreen
 import com.raaru.orekingdom.ui.screens.SignInScreen
@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
                         composable("signin") { SignInScreen(navController, vm, walletSender) }
                         composable("inbox") { InboxScreen(navController, vm, walletSender) }
                         composable("catchup") { CatchUpScreen(navController, vm, walletSender) }
-                        composable("join") { JoinScreen(navController, vm, walletSender) }
+                        composable("pass") { PassScreen(navController, vm, walletSender) }
                         composable("prestige") { PrestigeScreen(navController, vm, walletSender) }
                         composable("pinbuy") { PinBuyScreen(navController, vm, walletSender) }
                         composable(

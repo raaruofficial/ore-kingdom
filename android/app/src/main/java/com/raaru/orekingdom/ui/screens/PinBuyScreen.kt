@@ -1,8 +1,6 @@
 package com.raaru.orekingdom.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,12 +11,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,40 +33,41 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.raaru.orekingdom.data.ForumPayload
-import com.raaru.orekingdom.data.PinCheckout
 import com.raaru.orekingdom.data.ServedPinSlot
-import com.raaru.orekingdom.data.shortWallet
 import com.raaru.orekingdom.ui.ForumViewModel
 import com.raaru.orekingdom.ui.theme.OreAmber
 import com.raaru.orekingdom.ui.theme.OreEdge
+import com.raaru.orekingdom.ui.theme.OreSurface
 import com.raaru.orekingdom.ui.theme.OreSurfaceRaised
 import com.raaru.orekingdom.ui.theme.labelCaps
 import com.raaru.orekingdom.ui.theme.tnum
-import com.raaru.orekingdom.util.AssetSpec
-import com.raaru.orekingdom.util.Assets
-import com.raaru.orekingdom.util.formatAssetAmount
-import com.raaru.orekingdom.util.formatGrams
 import com.raaru.orekingdom.util.formatUsdCents
 import com.solana.mobilewalletadapter.clientlib.ActivityResultSender
 
 /**
- * Buying a paid pin ($250 for 12 hours, 2 spots in rotation): pick one
- * of your own threads, take the host's checkout, pay it, complete with
- * the signature. The spot state above the quote is the getPinSlots
- * read itself. Two truthful edges are built in, not papered over:
- * the host refuses a new checkout at create when both spots are
- * spoken for (nothing charged — its words surface verbatim), and a
- * completion that lands after both spots filled is DEFERRED by the
- * host — the pin activates when a spot frees, and this screen says
- * exactly that, with the earliest freeing time the read serves.
+ * The pin auction (Phase 3 — the flat pin checkout is retired): two
+ * spots rotate through the top of the River, won by auction for
+ * 12-hour runs. Bids start at the floor the host serves ($50, ruled
+ * 2026-12-03); the top standing bid takes the next free spot, and an
+ * exact tie at the top has no winner. A bid stands on your OWN
+ * thread and needs an active pass — the host enforces all of it, in
+ * its own words.
+ *
+ * Settlement is NOT open: how a winning bid is paid (escrow, refunds,
+ * nonpayment) is the owner's to rule and is not built, so a winning
+ * bid is an unpaid award and THIS SCREEN NEVER ASKS FOR A PAYMENT —
+ * there is none to make. The auction state renders from the host's
+ * getPinAuction / getPinSlots reads, never from a client table.
  */
 @Composable
 fun PinBuyScreen(navController: NavController, vm: ForumViewModel, sender: ActivityResultSender) {
     val forumState by vm.forumState.collectAsState()
     val servedSlots by vm.pinSlots.collectAsState()
+    val auction by vm.pinAuction.collectAsState()
     val paying by vm.paying.collectAsState()
     val payload = (forumState as? ForumViewModel.LoadState.Ready<*>)?.let {
         @Suppress("UNCHECKED_CAST")
@@ -74,30 +76,24 @@ fun PinBuyScreen(navController: NavController, vm: ForumViewModel, sender: Activ
     val ownThreads = payload?.threads?.filter { it.canPaidPin } ?: emptyList()
 
     var selectedThreadId by remember { mutableStateOf(0) }
-    // The effective selection: the member's pick while it is still
-    // one of their pinnable threads, else the first such thread.
     val effectiveThreadId =
         if (ownThreads.any { it.id == selectedThreadId }) {
             selectedThreadId
         } else {
             ownThreads.firstOrNull()?.id ?: 0
         }
-    var asset by remember { mutableStateOf<AssetSpec>(Assets.SOL) }
-    var checkout by remember { mutableStateOf<PinCheckout?>(null) }
-    var attempted by remember { mutableStateOf(false) }
+    var bidText by remember { mutableStateOf("") }
     var progress by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var resultNote by remember { mutableStateOf<String?>(null) }
     val haptics = LocalHapticFeedback.current
 
-    LaunchedEffect(Unit) { vm.loadPinSlots() }
+    LaunchedEffect(Unit) {
+        vm.loadPinSlots()
+        vm.loadPinAuction()
+    }
 
-    val selectedThread = ownThreads.firstOrNull { it.id == effectiveThreadId }
-    val earliestFree = servedSlots?.slots
-        ?.filterIsInstance<ServedPinSlot.Filled>()
-        ?.minByOrNull { it.endsAt }
-
-    Scaffold(topBar = { OreTopBar("Pin a thread", navController, showBack = true) }) { padding ->
+    Scaffold(topBar = { OreTopBar("Pin auction", navController, showBack = true) }) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -120,8 +116,8 @@ fun PinBuyScreen(navController: NavController, vm: ForumViewModel, sender: Activ
             }
 
             Text(
-                "Two pin spots rotate through the top of the River. A spot is " +
-                    "$250 for 12 hours.",
+                "Two pin spots rotate through the top of the River, won at auction " +
+                    "for 12 hours each. The top bid takes the next free spot.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -183,10 +179,33 @@ fun PinBuyScreen(navController: NavController, vm: ForumViewModel, sender: Activ
                         }
                     }
                 }
-                if (slots.deferredCount > 0) {
+                Spacer(Modifier.height(16.dp))
+            }
+
+            // The auction state, from the host's read.
+            auction?.let { a ->
+                OrePlaque {
+                    Text(
+                        "THE AUCTION",
+                        style = MaterialTheme.typography.labelCaps,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    QuoteRow("Bid floor", formatUsdCents(a.floorUsdCents))
+                    QuoteRow(
+                        "Top bid right now",
+                        a.topBidUsdCents?.let { formatUsdCents(it) } ?: "No bids yet"
+                    )
+                    QuoteRow("Standing bids", a.standingBids.toString())
+                    QuoteRow("Runs", "${a.windowHours} hours per spot, ${a.cap} spots")
+                    if (a.yourBidUsdCents != null) {
+                        QuoteRow("Your standing bid", formatUsdCents(a.yourBidUsdCents))
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "${slots.deferredCount} paid pin(s) are queued behind the current spots.",
+                        "Winning bids are awards for now: how a win is paid " +
+                            "(settlement) isn't open yet, so a bid never charges " +
+                            "you. When settlement opens, this screen will say so.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -194,152 +213,81 @@ fun PinBuyScreen(navController: NavController, vm: ForumViewModel, sender: Activ
                 Spacer(Modifier.height(16.dp))
             }
 
-            val quote = checkout
-            if (quote == null) {
-                if (ownThreads.isEmpty()) {
-                    Text(
-                        "Pins are for your own threads — post a thread first, then pin it from here.",
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                } else {
-                    Text("Your thread", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.height(4.dp))
-                    Column {
-                        ownThreads.forEach { thread ->
-                            Row {
-                                FilterChip(
-                                    selected = effectiveThreadId == thread.id,
-                                    onClick = { selectedThreadId = thread.id },
-                                    enabled = !paying,
-                                    label = { Text(thread.title) }
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Text("Pay in", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.height(4.dp))
-                    AssetPicker(assets = Assets.BUNDLE_MENU, selected = asset, enabled = !paying) {
-                        asset = it
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    Button(
-                        onClick = {
-                            error = null
-                            vm.preparePin(
-                                sender,
-                                threadId = effectiveThreadId,
-                                asset = asset,
-                                onReady = { checkout = it; attempted = false },
-                                onError = { error = it }
-                            )
-                        },
-                        enabled = !paying && effectiveThreadId != 0,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (paying) "Asking the host…" else "See the pin quote") }
-                }
+            if (ownThreads.isEmpty()) {
+                Text(
+                    "Bids stand on your own threads — post a thread first, then bid on it from here.",
+                    style = MaterialTheme.typography.bodyLarge
+                )
             } else {
-                OrePlaque {
-                    Text(
-                        "YOUR PIN QUOTE",
-                        style = MaterialTheme.typography.labelCaps,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    QuoteRow("Pin", formatUsdCents(quote.amountUsdCents))
-                    QuoteRow(
-                        "You pay",
-                        formatAssetAmount(quote.amountBase, quote.asset)
-                    )
-                    if (quote.asset == Assets.ORE) {
-                        QuoteRow("In grams", formatGrams(quote.amountBase))
-                    }
-                    QuoteRow("Runs", "${quote.hours} hours in the spotlight rotation")
-                    QuoteRow(
-                        "To",
-                        "The Relay, the kingdom treasury (${shortWallet(quote.destinationWallet)})"
-                    )
-                }
-                if (earliestFree != null && servedSlots?.activeCount == servedSlots?.cap) {
-                    Spacer(Modifier.height(12.dp))
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant
-                        ),
-                        border = BorderStroke(1.dp, OreEdge),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(modifier = Modifier.padding(14.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(44.dp)
-                                    .background(OreAmber, RoundedCornerShape(2.dp))
+                Text("Your thread", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.height(4.dp))
+                Column {
+                    ownThreads.forEach { thread ->
+                        Row {
+                            FilterChip(
+                                selected = effectiveThreadId == thread.id,
+                                onClick = { selectedThreadId = thread.id },
+                                enabled = !paying,
+                                label = { Text(thread.title) }
                             )
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                "Both spots are taken right now. If they are still taken " +
-                                    "when your payment confirms, your pin is queued and " +
-                                    "starts when the first spot frees — the earliest " +
-                                    "current pin ends ${formatEpochMs(earliestFree.endsAt)}.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Spacer(Modifier.width(8.dp))
                         }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                if (!quote.confirmable) {
-                    Text(
-                        "The host did not serve this pin checkout's payment reference, so " +
-                            "the payment can't be built in a form the host can verify. " +
-                            "Nothing was sent and nothing was charged — this surface arms " +
-                            "itself the moment the host serves it.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                } else if (attempted) {
-                    Text(
-                        "This checkout was already attempted. If the payment landed, it " +
-                            "finishes from “Payments to finish” on the River — it is never " +
-                            "paid twice.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    PaymentDisclosures()
-                    Spacer(Modifier.height(16.dp))
-                    Button(
-                        onClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            error = null
-                            progress = null
-                            attempted = true
-                            vm.executePin(
-                                sender, quote,
-                                threadId = effectiveThreadId,
-                                threadTitle = selectedThread?.title ?: "your thread",
-                                onProgress = { progress = it },
-                                onDone = { err, deferred ->
-                                    progress = null
-                                    when {
-                                        err == null && deferred -> resultNote =
-                                            "Paid and queued — your pin activates when a slot " +
-                                                "frees" +
-                                                (earliestFree?.let {
-                                                    ", around ${formatEpochMs(it.endsAt)}"
-                                                } ?: "") + "."
-                                        err == null -> resultNote = "Your pin is live in the spotlight."
-                                        else -> error = err
-                                    }
+                Text("Your bid (USD)", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = bidText,
+                    onValueChange = { bidText = it.filter { c -> c.isDigit() || c == '.' } },
+                    placeholder = { Text("50.00") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = OreSurface,
+                        unfocusedContainerColor = OreSurface,
+                        focusedBorderColor = OreAmber,
+                        unfocusedBorderColor = OreEdge
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "One standing bid per member — a new bid replaces your old one. " +
+                        "Bidding needs an active pass; the host checks.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(16.dp))
+                val bidCents = parseBidCents(bidText)
+                Button(
+                    onClick = {
+                        val cents = bidCents ?: return@Button
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        error = null
+                        progress = "Placing your bid…"
+                        vm.placePinBid(
+                            sender,
+                            threadId = effectiveThreadId,
+                            bidUsdCents = cents,
+                            onDone = { err ->
+                                progress = null
+                                if (err == null) {
+                                    resultNote =
+                                        "Your bid of ${formatUsdCents(cents)} stands. " +
+                                            "If it's on top when a spot frees, the spot is " +
+                                            "yours for 12 hours — as an award for now, " +
+                                            "since settlement isn't open."
+                                } else {
+                                    error = err
                                 }
-                            )
-                        },
-                        enabled = !paying,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(if (paying) "Working…" else "Pay & pin") }
-                }
+                            }
+                        )
+                    },
+                    enabled = !paying && effectiveThreadId != 0 && bidCents != null,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (paying) "Working…" else "Place bid") }
             }
 
             progress?.let {
@@ -356,4 +304,22 @@ fun PinBuyScreen(navController: NavController, vm: ForumViewModel, sender: Activ
             }
         }
     }
+}
+
+/** "50" -> 5000, "50.5" -> 5050; null when the text is not a clean
+ *  dollar figure. The floor itself is enforced by the host. */
+private fun parseBidCents(text: String): Int? {
+    val t = text.trim()
+    if (t.isEmpty()) return null
+    val parts = t.split(".")
+    if (parts.size > 2) return null
+    val dollars = parts[0].toIntOrNull() ?: return null
+    val cents = when {
+        parts.size == 1 -> 0
+        parts[1].length == 1 -> (parts[1].toIntOrNull() ?: return null) * 10
+        parts[1].length == 2 -> parts[1].toIntOrNull() ?: return null
+        else -> return null
+    }
+    val total = dollars * 100 + cents
+    return if (total > 0) total else null
 }
