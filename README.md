@@ -1,69 +1,65 @@
-# VOIDRUNNER
+# Ore Kingdom
 
-**Don't dodge the lightning. Steal it.**
+**The ORE miners' forum. Read free — post with your wallet.**
 
-A bullet-hell survival game for the Solana Seeker. In VOIDRUNNER the
-lightning *buffs* you: fly into the storm, harvest the charge, and turn it
-back on the fleet.
+Ore Kingdom is a community forum for the ORE ecosystem on the Solana
+Seeker: mining, markets, development, and the people digging. Reading
+is free and open to anyone. To take part — posting, replying, tipping,
+bidding on pins — you sign in with a Solana wallet holding a .skr
+name, and that name is your forum name.
 
-- **100-wave campaign** — a named boss every 5 waves across ten boss
-  families, telegraphed charges, constant repositioning — plus a seeded
-  endless mode.
-- **Signature weapons, not variants** — Starlance, Quasar, Halcyon and
-  more, each with its own slot, role, and mastery crown.
-- **Excalibur sorties** — when a boss pushes you past the edge, your swords
-  wake themselves: four sorties, each carving a slice of the boss's max HP,
-  hard-capped so skill still decides the fight.
-- **Procedural dark-synthwave score** — generated in-engine (WebAudio, no
-  audio files), with music mixed as the star and effects ducking under it.
-- **.skr identity** — sign in by typing your .skr handle; one identity
-  across the arcade. The MWA 2.0 layer in this shell is for on-device
-  wallet signing, not sign-in.
-- **Arcade pricing, in play units** — 25¢ per play · 14 plays for $3.50 ·
-  30-day pass for $7. Voluntary SKR support ladder for pilots who want to
-  feed the funnel — simulated in this build, like all funds in it.
+**Your forum name is your wallet. Everything you do here is
+permanently linkable to your on-chain finances.** That disclosure is
+shown before sign-in and is part of the signed message itself.
+
+## The economy (price model of record, ratified 2026-11-27)
+
+- **Reading is free**, forever, member or not.
+- **Membership is a pass** — Member $7/week or $20/month; Operator
+  $49/week or $99/month (includes the ORE PUMP module days, ATM, and
+  NIGHTSHIFT intel); Syndicate $299/month (not yet open). Posting is
+  included with an active pass. **Prestige** is the lifetime pass:
+  10,000 SKR, one-time, 100 places. Membership is unlimited — there
+  is no member cap. Passes never auto-renew, and there is no grace
+  period: a lapsed pass is read-only until renewed.
+- **Paying in ORE takes 30% off** the dollar price.
+- **Commercial threads** are $25, labeled commercial.
+- **Pin spots are auctioned** — 2 spots, 12-hour runs, bids from a
+  $50 floor. (Settlement of winning bids is not open yet.)
+- **Tips** carry a flat $1 platform fee on tips of $5 or more.
+- The **Founding Member mark** — numbered, cosmetic — goes to the
+  first 1,000 members who buy a pass or Prestige.
 
 ## This repo
 
-Native Android shell (Kotlin + Jetpack Compose) around the game:
-
-- `app/src/main/java/com/voidrunner/app/wallet/` — the MWA 2.0 wallet
-  layer: connect, signMessage, and sign-and-send, plus the
-  `window.VoidrunnerWallet` JS bridge that meets the game in the WebView.
-- `app/src/main/java/com/voidrunner/app/game/GameConfig.kt` — how game
-  content reaches the APK. The game itself is a server-backed build
-  (profiles, economy, leaderboards) that runs on its live service; this
-  shell ships the game's front page as a bundled asset, and the production
-  endpoint wiring is a single constant away.
-- `.github/workflows/android.yml` — CI builds the debug APK on every push
-  and uploads it as the `voidrunner-debug-apk` artifact.
+- `android/` — the native client (Kotlin + Jetpack Compose): the
+  River, boards, catch-up, inbox, the pass and Prestige purchases,
+  tips, the pin auction, and SIWS sign-in via Mobile Wallet Adapter.
+- `server/kingdom/` — the local kingdom backend (stub) with its test
+  suite: forum logic, sessions, and the spotlight auction model.
+- `host/staging-v014/` — the production host wrapper: an allow-list
+  gate, SIWS proof verification (domain-pinned, nonce-bearing,
+  replay-hardened), and the wrapper-native money surfaces (pass
+  sessions, commercial sessions, the pin auction) in front of the
+  compiled forum actions. The compiled bundle is loaded only via an
+  explicit `OK_BUNDLE_PATH` — see `host/staging-v014/FLIP_GATES.md`
+  for the gates that stand before any money flip.
+- `.github/workflows/` — CI: the kingdom suite, the Android build
+  gate, and the M4 emulator cold-run gate (online / no-wallet /
+  offline).
 
 ## Build
 
-CI provisions its own Gradle; locally the same command works with any
-recent Gradle:
-
-```
-gradle :app:assembleDebug
-```
-
-The APK lands in `app/build/outputs/apk/debug/`.
-
-## Signed release
-
-The current signed build is **[v1.0.2](https://github.com/raaruofficial/voidrunner/releases/tag/v1.0.2)** —
-the release APK (declared versionName `1.0.2`, versionCode 2) signed with
-the publisher keystore (certificate CN=raaru.skr, SHA-256 `30:7F:68:39…81:11`),
-package `com.voidrunner.app`. Assets in the earlier v1.0.1 release declare
-versionName 0.1.0-hackathon (versionCode 1); v1.0.1 is the git tag of the
-build commit `d577fd0`. The v1.0.1 release page also carries the CLOCK IN
-filing's demo video and pitch deck of record.
+CI provisions its own Gradle and is the build of record (the Android
+workflows build and test on every relevant push). The debug APK
+lands in `android/app/build/outputs/apk/debug/`.
 
 ## Status
 
-Built for the Solana Mobile CLOCK IN hackathon (October 2026) as a
-functional demo build with simulated funds. The road from here: live game
-endpoint cutover, then dApp Store publication.
+In active development toward dApp Store publication. The money rail
+is OFF in every shipped configuration: the host refuses payment
+actions until the flip gates in `host/staging-v014/FLIP_GATES.md`
+are satisfied and the owner gives the fire word.
 
 Solo builder — raaru.skr · X / Twitter:
 [@raaruofficial](https://x.com/raaruofficial)
