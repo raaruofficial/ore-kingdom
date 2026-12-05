@@ -10,7 +10,7 @@
 # Two legs in one run, both testing APKs built by android-native:
 #   before-main   — main's build (run 47256447585, head 908d287):
 #                   the launcher is expected to open the FORUM.
-#   after-branch  — this branch's build (run 47459621122):
+#   after-branch  — this branch's build (run 47461094565):
 #                   the launcher is expected to open the CLIENT.
 # (workflow_dispatch cannot target a workflow that lives only on a
 # non-default branch, so this lane fires on pushes to this branch.)
@@ -72,7 +72,7 @@ jobs:
     name: Surface proof — AFTER (branch APK, client face expected)
     runs-on: ubuntu-latest
     env:
-      APK_RUN_ID: "47459621122"
+      APK_RUN_ID: "47461094565"
       EXPECT_FACE: client
       LABEL: after-branch
     steps:
