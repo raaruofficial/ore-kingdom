@@ -3,9 +3,11 @@ package com.raaru.orekingdom.kingdom
 import android.util.Base64
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
@@ -19,7 +21,13 @@ class WsClient(
     private val url: String,
     private val headers: Map<String, String> = emptyMap(),
     private val listener: Listener,
+    private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+    private val handshakeTimeoutMs: Int = DEFAULT_HANDSHAKE_TIMEOUT_MS,
 ) {
+    companion object {
+        const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+        const val DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
+    }
     interface Listener {
         fun onOpen()
         fun onMessage(text: String)
@@ -51,10 +59,33 @@ class WsClient(
             val host = uri.host ?: throw IllegalArgumentException("websocket url has no host: $url")
             val path = (uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/") +
                 (uri.rawQuery?.let { "?$it" } ?: "")
+            // Bounded connect + upgrade (P2 follow-on, found by the
+            // 2026-12-04 surface proof): the previous form —
+            // Socket(host, port) with no timeouts anywhere — let a
+            // single stalled connect/handshake park the transport's
+            // one reconnect loop for minutes (kernel SYN retries ran
+            // ~176s in the proof while HTTP on the same host answered
+            // in milliseconds; Caddy logged no /ws attempt for the
+            // whole window). A dead path must FAIL the attempt so the
+            // loop's backoff policy stays in charge.
             val sock = if (secure) {
-                SSLSocketFactory.getDefault().createSocket(host, port) as Socket
+                SSLSocketFactory.getDefault().createSocket()
             } else {
-                Socket(host, port)
+                Socket()
+            }
+            try {
+                sock.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                // The TLS handshake + the 101 response must complete
+                // promptly; a peer (or path) that accepts and then
+                // goes silent fails this attempt instead of parking
+                // it. Cleared once the socket is open — the read
+                // loop's blocking reads are the live state.
+                sock.soTimeout = handshakeTimeoutMs
+                if (sock is SSLSocket) sock.startHandshake()
+            } catch (e: Exception) {
+                try { sock.close() } catch (_: Exception) {
+                }
+                throw e
             }
             socket = sock
             val input = BufferedInputStream(sock.getInputStream())
@@ -92,6 +123,7 @@ class WsClient(
                 if (line.isEmpty()) break
             }
 
+            sock.soTimeout = 0
             listener.onOpen()
             val assembler = WsFrameAssembler()
             val chunk = ByteArray(16 * 1024)

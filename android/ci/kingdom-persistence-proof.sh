@@ -335,6 +335,7 @@ if tap_found 09-general-live edittext ""; then
   sleep 5
   dump_ui 11-after-post
   shot 11-after-post
+  POST_RENDERED=0
   if python3 - "$EVIDENCE/11-after-post.xml" "$APP_MARKER" <<'PY'
 import re, sys
 xml = open(sys.argv[1], encoding='utf-8', errors='replace').read()
@@ -353,7 +354,18 @@ for m in re.finditer(r'<node[^>]*>', xml):
 sys.exit(0 if (in_message and not in_composer) else 1)
 PY
   then
-    ok "in-app post round-trip: '$APP_MARKER' rendered as a channel message after send (composer emptied)"
+    POST_RENDERED=1
+  fi
+  # A pending outbox row ALSO renders the marker as a message node —
+  # the 2026-12-04 run's leg-5 OK was exactly that false positive (the
+  # row still carried its 'Sending…' chip and the server history,
+  # cross-checked afterwards, had no such message). A landed post
+  # carries NO delivery chip anywhere on screen.
+  if [ "$POST_RENDERED" = 1 ] \
+     && ! grep -q "Sending…" "$EVIDENCE/11-after-post.xml" \
+     && ! grep -q "QUEUED, NOT SENT" "$EVIDENCE/11-after-post.xml" \
+     && ! grep -q "FAILED TO SEND" "$EVIDENCE/11-after-post.xml"; then
+    ok "in-app post round-trip: '$APP_MARKER' rendered as a delivered channel message (no delivery chip; composer emptied)"
   else
     fail "in-app post did NOT land in the rendered channel (marker $APP_MARKER; see 11-after-post.xml/png) — this is the P2 defect surface"
   fi
@@ -426,6 +438,31 @@ done
 shot 14-restored
 if [ "$LANDED" = 1 ]; then
   ok "severed post landed after the path was restored — resent by the outbox, no retyping"
+elif grep -q "FAILED TO SEND" "$EVIDENCE/14-restore-12.xml"; then
+  # The designed manual path: an exhausted entry waits for its tap.
+  # Tap the failed row (tap-to-retry) and require the landing then.
+  note "auto-resend did not land it; the entry waits at FAILED — exercising the designed tap-to-retry"
+  if tap_text 14-restore-12 "$SEVER_MARKER"; then
+    note "tapped the FAILED row (tap-to-retry)"
+    for i in $(seq 1 12); do
+      sleep 5
+      dump_ui "15-retry-$i"
+      if grep -q "$SEVER_MARKER" "$EVIDENCE/15-retry-$i.xml" \
+         && ! grep -q "Sending…" "$EVIDENCE/15-retry-$i.xml" \
+         && ! grep -q "QUEUED, NOT SENT" "$EVIDENCE/15-retry-$i.xml" \
+         && ! grep -q "FAILED TO SEND" "$EVIDENCE/15-retry-$i.xml"; then
+        LANDED=1
+        note "severed post landed after tap-to-retry (poll $i)"
+        break
+      fi
+    done
+    shot 15-retried
+  fi
+  if [ "$LANDED" = 1 ]; then
+    ok "severed post landed via the designed tap-to-retry after auto-resend exhausted (visible FAILED state, never silent)"
+  else
+    fail "severed post did NOT land even after tap-to-retry (see 14-restore-*.xml, 15-retry-*.xml)"
+  fi
 else
   fail "severed post did NOT land within 60s of restoring the path (see 14-restore-*.xml)"
 fi
