@@ -69,6 +69,32 @@ class SessionStore(context: Context) {
             }.apply()
         }
 
+    /** The kingdom (Discord-framework) session credential: base64 JSON
+     *  of the SIWS proof minted with Request ID "kingdomSession" during
+     *  sign-in (ForumViewModel.signIn). The kingdom backend verifies
+     *  the proof itself and binds a server-side session to it. This is
+     *  NOT the MWA auth token above; the two never substitute. */
+    var kingdomToken: String?
+        get() = prefs.getString("kingdomToken", null)
+        set(value) {
+            prefs.edit().apply {
+                if (value == null) remove("kingdomToken") else putString("kingdomToken", value)
+            }.apply()
+        }
+
+    /** The wallet the kingdom session names, stored with [kingdomToken].
+     *  The kingdom transport falls back to it when the forum's own
+     *  signed-in wallet ([wallet]) is absent: the two surfaces gate
+     *  independently — the forum may refuse a wallet (e.g. no .skr
+     *  name) that the kingdom backend provisions on its own terms. */
+    var kingdomWallet: String?
+        get() = prefs.getString("kingdomWallet", null)
+        set(value) {
+            prefs.edit().apply {
+                if (value == null) remove("kingdomWallet") else putString("kingdomWallet", value)
+            }.apply()
+        }
+
     // ---------- parked payment signatures (R3/R4 discipline) ----------
     // After signAndSend returns a signature, the send is ambiguous by
     // nature: the payment may land even if every later check fails.

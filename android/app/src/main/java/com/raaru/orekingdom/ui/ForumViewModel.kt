@@ -1,6 +1,7 @@
 package com.raaru.orekingdom.ui
 
 import android.app.Application
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.raaru.orekingdom.OreKingdomApp
@@ -492,6 +493,29 @@ class ForumViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _siwsProofs.value = mapOf(proof.action to proof)
+            // The kingdom (Discord-framework) session rides this same
+            // sign-in: one extra proof, Request ID "kingdomSession",
+            // minted while the wallet is warm from the authenticateSiws
+            // signature, stored as the kingdom transport's Bearer
+            // credential (base64 of the HostApi.siwsIdentity JSON — the
+            // carriage the kingdom backend's auth expects). It is
+            // minted BEFORE the forum host's verdict, on purpose: the
+            // kingdom backend does its own authorization (an unknown
+            // wallet is provisioned a free record), so a wallet the
+            // forum gates — e.g. one holding no .skr name yet — still
+            // receives its client session. A declined or failed kingdom
+            // signature never fails the forum sign-in; the client
+            // simply stays signed out until a later sign-in mints it.
+            makeProof(sender, "kingdomSession").onSuccess { kingdomProof ->
+                val identity = hostApi.siwsIdentity(
+                    kingdomProof.message, kingdomProof.signature, kingdomProof.publicKey
+                )
+                sessionStore.kingdomToken = Base64.encodeToString(
+                    identity.toString().toByteArray(Charsets.UTF_8),
+                    Base64.NO_WRAP
+                )
+                sessionStore.kingdomWallet = kingdomProof.wallet
+            }
             when (val result = hostApi.authenticateSiws(
                 proof.wallet, proof.message, proof.signature, proof.publicKey
             )) {

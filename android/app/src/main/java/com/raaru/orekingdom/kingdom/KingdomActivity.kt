@@ -15,8 +15,10 @@ import com.raaru.orekingdom.OreKingdomApp
  * directive of 2026-11-26): the Discord-class client is the product's
  * front door. MainActivity (the forum client) remains reachable from
  * inside this shell (Profile -> Forum). The session credential is
- * the app's existing session token; the wallet header carries the
- * signed-in wallet.
+ * the kingdomSession SIWS proof minted at sign-in and stored as
+ * SessionStore.kingdomToken; the wallet header carries the
+ * signed-in wallet (the kingdom session's own wallet as fallback —
+ * the forum and the kingdom gate independently).
  */
 class KingdomActivity : ComponentActivity() {
 
@@ -26,8 +28,8 @@ class KingdomActivity : ComponentActivity() {
         val app = application as OreKingdomApp
         val transport = KingdomTransport(
             baseUrl = BuildConfig.KINGDOM_API_URL,
-            sessionToken = { app.sessionStore.authToken },
-            walletAddress = { app.sessionStore.wallet },
+            sessionToken = { app.sessionStore.kingdomToken },
+            walletAddress = { app.sessionStore.wallet ?: app.sessionStore.kingdomWallet },
         )
         // lifecycleScope is main-confined, as EntitlementStore requires.
         val session = KingdomSession(transport, lifecycleScope, applicationContext)
