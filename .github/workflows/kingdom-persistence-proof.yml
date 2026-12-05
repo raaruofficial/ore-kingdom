@@ -1,0 +1,142 @@
+# Ore Kingdom — PERSISTENCE+POSTING surface proof (branch kingdom-persistence-posting-2026-12-04).
+#
+# A proof lane, not a build gate: cold-runs the persistence+posting
+# debug APK (built by android-native on this branch, KINGDOM_API_URL =
+# https://kingdom.137-184-143-128.sslip.io) on the API 35 emulator
+# against the DEPLOYED kingdom backend on ore-spare. No local backend
+# is started: the walk signs in for real (Mock MWA Wallet carrying the
+# backend's published TEST fixture key -> the seeded member u_sess;
+# authenticateSiws + kingdomSession proofs approved in the wallet),
+# relaunches, and asserts the client renders data that exists only in
+# the deployed service's state (the PERSIST-PROBE marker posted into
+# the deployed service before the run — it persists, P1), posts from
+# inside the app (the leg that failed in the live-backend lane; P2's
+# fix must land it), then severs the path with airplane mode,
+# posts into the dead path (must reach a visible QUEUED/FAILED state,
+# never a silent "Sending…"), restores, and requires the queued post
+# to land without retyping.
+#
+# Fires on pushes to this branch that touch the proof lane (the
+# estate's pattern: workflow_dispatch cannot target a workflow that
+# lives only on a non-default branch). The APK is fetched from the
+# latest successful android-native run on this same branch.
+#
+# Surface honesty: CI emulator (API 35, x86_64, SwiftShader), debug
+# APK, mock wallet. EMULATION evidence, never a device number.
+
+name: Kingdom persistence+posting surface proof
+
+on:
+  push:
+    branches: [kingdom-persistence-posting-2026-12-04]
+    paths:
+      - ".github/workflows/kingdom-persistence-proof.yml"
+      - "android/ci/kingdom-persistence-proof.sh"
+      - "android/ci/derive-mock-seed.mjs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DEPLOYED_MARKER: "PERSIST-PROBE-p1p2"
+  MOCK_COMMIT: "d444aff0c72dadd0f5c442ea2bc3559b62916e01"
+
+jobs:
+  live-proof:
+    name: Surface proof — persistence+posting (ore-spare deployment)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the persistence+posting APK (latest successful android-native run on this branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID="$(gh run list --workflow android-native.yml --branch kingdom-persistence-posting-2026-12-04 --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          echo "android-native run: $RUN_ID"
+          test -n "$RUN_ID" && test "$RUN_ID" != "null"
+          gh run download "$RUN_ID" -n ore-kingdom-native-debug-apk -D apk-under-test
+          ls -la apk-under-test
+          sha256sum apk-under-test/app-debug.apk | tee apk-sha256.txt
+
+      # JDK note (recorded substitution, per the wallet rig's own
+      # fallback rule): the rig's pinned Temurin 17.0.21.1+2 string is
+      # rejected by setup-java's SemVer validation in this lane, so the
+      # MOCK WALLET build (test equipment only — the product APK is
+      # built by android-native) uses the runner's Temurin 17 with the
+      # documented interim mitigation -XX:-UseBASE64Intrinsics. Never
+      # floated silently: the substitution and its reason live here.
+      - name: Set up JDK 17 (mock build only; pinned-build substitution recorded above)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Derive the mock wallet seed (backend TEST fixture identity)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The fixture lives on the backend-auth branch (the code of
+          # record for the deployed service); pinned by commit SHA.
+          FIXTURE_REF: "267d8537ee7915c34e7ecb439a359637f4746b0c"
+        run: |
+          gh api "repos/raaruofficial/ore-kingdom/contents/server/kingdom/fixtures/auth-test-identity.json?ref=$FIXTURE_REF" \
+            --jq '.content' | base64 -d > "$RUNNER_TEMP/auth-test-identity.json"
+          node android/ci/derive-mock-seed.mjs \
+            "$RUNNER_TEMP/auth-test-identity.json" \
+            "$RUNNER_TEMP/mock-seed.b58"
+
+      - name: Clone + build the pinned Mock MWA Wallet (fixture key)
+        env:
+          JAVA_TOOL_OPTIONS: '-XX:-UseBASE64Intrinsics'
+        run: |
+          set -euo pipefail
+          git clone https://github.com/solana-mobile/mock-mwa-wallet "$GITHUB_WORKSPACE/mock-src"
+          cd "$GITHUB_WORKSPACE/mock-src"
+          git checkout "$MOCK_COMMIT"
+          git rev-parse HEAD
+          {
+            printf 'privateKey=%s\n' "$(cat "$RUNNER_TEMP/mock-seed.b58")"
+            printf 'walletName=%s\n' "OreKingdomTestWallet"
+            printf 'sdk.dir=%s\n' "$ANDROID_HOME"
+          } > local.properties
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --console=plain --no-daemon 2>&1 | tail -n 25
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/mock-debug.apk"
+          ls -la "$GITHUB_WORKSPACE/mock-debug.apk"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Persistence+posting proof on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          # pixel_6 (1080x2400) — the wallet rig's documented profile.
+          # The runner's default AVD is 320x640, in which the mock
+          # wallet's sign sheet never composes its Approve/Cancel row
+          # (proof run 47470179642 evidence: the sheet's hierarchy ends
+          # at the message body, no buttons exist to tap).
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 2048
+          script: bash android/ci/kingdom-persistence-proof.sh "$GITHUB_WORKSPACE/apk-under-test/app-debug.apk" "$GITHUB_WORKSPACE/mock-debug.apk" "$GITHUB_WORKSPACE/evidence" "${{ env.DEPLOYED_MARKER }}"
+
+      - name: Upload surface evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: persistence-proof-evidence
+          path: evidence
+          if-no-files-found: warn
