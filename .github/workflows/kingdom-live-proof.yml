@@ -118,6 +118,12 @@ jobs:
           api-level: 35
           target: google_apis
           arch: x86_64
+          # pixel_6 (1080x2400) — the wallet rig's documented profile.
+          # The runner's default AVD is 320x640, in which the mock
+          # wallet's sign sheet never composes its Approve/Cancel row
+          # (proof run 47470179642 evidence: the sheet's hierarchy ends
+          # at the message body, no buttons exist to tap).
+          profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 2048
           script: bash android/ci/kingdom-live-proof.sh "$GITHUB_WORKSPACE/apk-under-test/app-debug.apk" "$GITHUB_WORKSPACE/mock-debug.apk" "$GITHUB_WORKSPACE/evidence" "${{ env.DEPLOYED_MARKER }}"
