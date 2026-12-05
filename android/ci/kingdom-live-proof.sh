@@ -311,20 +311,42 @@ if tap_found 09-general-live edittext ""; then
   sleep 1
   dump_ui 10-composer
   shot 10-composer
-  if tap_sub 10-composer "Send" || tap_text 10-composer "Send"; then
-    note "tapped Send"
+  # EXACT-text Send only. Proof run 47471234867's post leg was a
+  # driver false positive: a substring tap on "Send" matched a seeded
+  # message body ("Send 1 SOL to double it...") and opened its context
+  # sheet, and the pass grep then matched the marker still sitting in
+  # the composer. The assertion below therefore requires the marker
+  # in a NON-EditText node AND an emptied composer.
+  if tap_text 10-composer "Send"; then
+    note "tapped the Send button (exact text)"
   else
-    # icon-only send: tap right end of the composer row
     adb shell input tap 1000 2250
-    note "no textual Send control; tapped the composer's right end (see 10-composer.xml)"
+    note "no exact Send button; tapped the composer's right end (see 10-composer.xml)"
   fi
   sleep 5
   dump_ui 11-after-post
   shot 11-after-post
-  if grep -q "$APP_MARKER" "$EVIDENCE/11-after-post.xml"; then
-    ok "in-app post round-trip: '$APP_MARKER' rendered in the channel after send"
+  if python3 - "$EVIDENCE/11-after-post.xml" "$APP_MARKER" <<'PY'
+import re, sys
+xml = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+marker = sys.argv[2]
+in_message = False
+in_composer = False
+for m in re.finditer(r'<node[^>]*>', xml):
+    tag = m.group(0)
+    t = re.search(r'text="([^"]*)"', tag)
+    if not t or marker not in t.group(1):
+        continue
+    if 'android.widget.EditText' in tag:
+        in_composer = True
+    else:
+        in_message = True
+sys.exit(0 if (in_message and not in_composer) else 1)
+PY
+  then
+    ok "in-app post round-trip: '$APP_MARKER' rendered as a channel message after send (composer emptied)"
   else
-    soft "in-app post did not render within the window (marker $APP_MARKER; see 11-after-post.xml) — driver/composer limitation or refusal; the service-level round-trip is proven separately"
+    soft "in-app post not proven by the capture (marker $APP_MARKER; see 11-after-post.xml/png) — the service-level round-trip is proven separately"
   fi
 else
   soft "no composer EditText found on the channel screen (see 09-general-live.xml) — in-app post not driven"
