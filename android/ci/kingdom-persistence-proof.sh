@@ -33,7 +33,7 @@
 #      evidence/app-marker.txt for off-device cross-verification.
 #   6. Sever/restore (P2's failure leg): airplane mode ON, post a
 #      (Re-fired after the WsClient timeout fix landed in 53d2be8, and
-#      again on the TEMP-diagnostic build 7ea1295, so
+#      again on the root-cause build b500b3e (writer-thread fix), so
 #      the proof fetches the fixed android-native build.)
 #      second marker into the dead path — it must reach a VISIBLE
 #      non-sending state (QUEUED or FAILED), never sit at "Sending…"
