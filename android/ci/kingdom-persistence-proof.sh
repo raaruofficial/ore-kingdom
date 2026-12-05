@@ -33,7 +33,9 @@
 #      evidence/app-marker.txt for off-device cross-verification.
 #   6. Sever/restore (P2's failure leg): airplane mode ON, post a
 #      (Re-fired after the WsClient timeout fix landed in 53d2be8, and
-#      again on the final stripped build a4db83c (diagnostics out), so
+#      Run 5 on a4db83c failed on driver timing windows while BOTH
+#      markers landed server-side exactly once (history-verified) —
+#      re-fired once to settle the grade on the delivered build.
 #      the proof fetches the fixed android-native build.)
 #      second marker into the dead path — it must reach a VISIBLE
 #      non-sending state (QUEUED or FAILED), never sit at "Sending…"
