@@ -381,11 +381,11 @@ try {
   const po = await new WsTest().connect("u_host");
   po.send({ type: "subscribe", payload: { channel_ids: ["ch_general"] } });
   // The snapshot is one frame per user and they can arrive in separate
-  // chunks — wait until all five users are represented before counting.
+  // chunks — wait until all six users are represented before counting.
   const snapDeadline = Date.now() + 3000;
   const snapUsers = () => new Set(po.frames.filter((f) => f.type === "presence").map((f) => f.payload.presence.user_id));
-  while (snapUsers().size < 5 && Date.now() < snapDeadline) await new Promise((r) => setTimeout(r, 25));
-  ok(snapUsers().size === 5, "presence edge: subscribe snapshot covers every user");
+  while (snapUsers().size < 6 && Date.now() < snapDeadline) await new Promise((r) => setTimeout(r, 25));
+  ok(snapUsers().size === 6, "presence edge: subscribe snapshot covers every user");
   const freeOffline = (f) => f.type === "presence" && f.payload.presence.user_id === "u_free" && f.payload.presence.state === "offline";
   const freeOnline = (f) => f.type === "presence" && f.payload.presence.user_id === "u_free" && f.payload.presence.state === "online";
   const offlineBase = po.count(freeOffline);
@@ -903,7 +903,7 @@ try {
   const meBadWallet = await (await fetch(BASE + "/api/me", { headers: { "x-kingdom-wallet": "wallet_nope" } })).json();
   ok(meBadWallet.user_id === "u_host", "identity edge: a non-matching wallet falls back to u_host");
   const membersRes = await get("/api/members", "u_host");
-  ok(membersRes.status === 200 && membersRes.body.members.length === 5, "members edge: the list returns all five seeded users");
+  ok(membersRes.status === 200 && membersRes.body.members.length === 6, "members edge: the list returns all six seeded users");
   ok(membersRes.body.members.every((m) => Object.keys(m).sort().join(",") === "display_name,founding,moderator,role,user_id"),
     "members edge: every member carries exactly the memberShape keys");
   const mods = membersRes.body.members.filter((m) => m.moderator);
@@ -1128,10 +1128,10 @@ try {
   const c54Sock = await new WsTest().connect("u_free");
   c54Sock.send({ type: "subscribe", payload: { channel_ids: [] } });
   await new Promise((r) => setTimeout(r, 300));
-  const c54Snap = c54Sock.frames.filter((f) => f.type === "presence").slice(-5);
-  ok(c54Sock.count((f) => f.type === "error") === 0 && c54Snap.length === 5 &&
-    c54Snap.map((f) => f.payload.presence.user_id).sort().join(",") === "u_free,u_host,u_mod,u_op,u_spammer",
-    "subscribe edge: an empty channel list still delivers the five-user presence snapshot, no error");
+  const c54Snap = c54Sock.frames.filter((f) => f.type === "presence").slice(-6);
+  ok(c54Sock.count((f) => f.type === "error") === 0 && c54Snap.length === 6 &&
+    c54Snap.map((f) => f.payload.presence.user_id).sort().join(",") === "u_free,u_host,u_mod,u_op,u_sess,u_spammer",
+    "subscribe edge: an empty channel list still delivers the six-user presence snapshot, no error");
   c54Sock.send({ type: "subscribe", payload: { channel_ids: ["ch_nope"] } });
   const c54Err = await c54Sock.waitFor((f) => f.type === "error", "c54 unknown id refusal");
   ok(c54Err.payload.code === "not_entitled" && c54Err.payload.channel_id === "ch_nope",
@@ -1140,7 +1140,7 @@ try {
   const c54Before = c54Sock.count((f) => f.type === "presence");
   c54Sock.send({ type: "subscribe", payload: { channel_ids: ["ch_general"] } });
   await new Promise((r) => setTimeout(r, 300));
-  ok(c54Sock.count((f) => f.type === "presence") === c54Before + 5,
+  ok(c54Sock.count((f) => f.type === "presence") === c54Before + 6,
     "subscribe edge: a second subscribe re-sends the full presence snapshot");
   c54Sock.close();
   c54Sock.close();
@@ -1447,6 +1447,204 @@ c55Sock.close(); c55Other.close();
   });
   ok(!b2WsHead.includes("101"), "B-2: WS upgrade with stub identity is refused in a default boot (no 101)");
   bare.kill();
+
+  // 22 — Production SIWS session auth (2026-12-04): a third boot in
+  // the production shape (no KINGDOM_DEV_HOOKS) where identity comes
+  // only from a real signed SIWS session proof (auth.mjs — the host
+  // wrapper's verification, mirrored). The signing keys are the
+  // TEST-ONLY fixture identity (fixtures/auth-test-identity.json —
+  // holds nothing) plus a runtime-generated stranger wallet.
+  const AUTH_PORT = 18803;
+  const authSrv = await bootBare(AUTH_PORT);
+  const AUTH = `http://127.0.0.1:${AUTH_PORT}`;
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/auth-test-identity.json", import.meta.url), "utf8"));
+  const fixtureKey = crypto.createPrivateKey({
+    key: Buffer.from(fixture.secretKeyPkcs8Base64, "base64"), format: "der", type: "pkcs8",
+  });
+  const stranger = crypto.generateKeyPairSync("ed25519");
+  const strangerRaw = stranger.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+  const { base58Encode: b58 } = await import("./auth.mjs");
+  const strangerAddress = b58(strangerRaw);
+  // The canonical message text, byte-identical to the client's
+  // SiwsMessage.buildText(address, action, issuedAt) — same domain,
+  // statement, field order, and B-6 fields (expiry = issuedAt + TTL,
+  // Request ID = the action).
+  const DISCLOSURE = "Your forum name is your wallet. Everything you do here is permanently linkable to your on-chain finances";
+  function siwsText(address, { action = "kingdomSession", issuedAt = new Date(), ttlSec = 300, omit = null, requestId = undefined } = {}) {
+    const fields = [
+      "URI: https://orekingdom.137-184-143-128.sslip.io",
+      "Version: 1",
+      "Chain ID: mainnet",
+      `Issued At: ${issuedAt.toISOString()}`,
+    ];
+    if (omit !== "expiry") fields.push(`Expiration Time: ${new Date(issuedAt.getTime() + ttlSec * 1000).toISOString()}`);
+    fields.push(`Request ID: ${requestId ?? action}`);
+    return `orekingdom.137-184-143-128.sslip.io wants you to sign in with your Solana account:\n${address}\n\n${DISCLOSURE}\n\n${fields.join("\n")}`;
+  }
+  function makeProof(privKey, rawPub, address, opts = {}) {
+    const text = siwsText(address, opts);
+    const sig = crypto.sign(null, Buffer.from(text, "utf8"), privKey);
+    const proof = {
+      messageBase64: Buffer.from(text, "utf8").toString("base64"),
+      signatureBase64: sig.toString("base64"),
+      publicKeyBase64: Buffer.from(rawPub).toString("base64"),
+    };
+    return { proof, token: Buffer.from(JSON.stringify(proof), "utf8").toString("base64"), text };
+  }
+  const fixtureRaw = Buffer.from(fixture.publicKeyBase64, "base64");
+  const sess1 = makeProof(fixtureKey, fixtureRaw, fixture.address);
+  async function authGet(path, token, wallet) {
+    const headers = {};
+    if (token !== null) headers.authorization = `Bearer ${token}`;
+    if (wallet !== null) headers["x-kingdom-wallet"] = wallet;
+    const r = await fetch(AUTH + path, { headers });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+  async function authPost(path, obj, token, wallet) {
+    const headers = { "content-type": "application/json" };
+    if (token !== null) headers.authorization = `Bearer ${token}`;
+    if (wallet !== null) headers["x-kingdom-wallet"] = wallet;
+    const r = await fetch(AUTH + path, { method: "POST", headers, body: JSON.stringify(obj) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+  // Valid session accepted — REST surface, seeded member identity.
+  const aMe = await authGet("/api/me", sess1.token, fixture.address);
+  ok(aMe.status === 200 && aMe.body.user_id === "u_sess" && aMe.body.member.role === "member",
+    "AUTH: a valid signed SIWS session is accepted and resolves the seeded member by wallet");
+  const aEnts = await authGet("/api/entitlements", sess1.token, fixture.address);
+  ok(aEnts.status === 200 && aEnts.body.role === "member" && aEnts.body.capabilities.post.includes("ch_general"),
+    "AUTH: member entitlements follow the validated wallet (post includes #general)");
+  const aChans = await authGet("/api/channels", sess1.token, fixture.address);
+  ok(aChans.status === 200 && aChans.body.channels.some((c) => c.id === "ch_strategy"),
+    "AUTH: the member session reads member-gated channels (#strategy)");
+  // The same proof re-presented resumes its session (no second mint).
+  const aMe2 = await authGet("/api/me", sess1.token, fixture.address);
+  ok(aMe2.status === 200 && aMe2.body.user_id === "u_sess",
+    "AUTH: re-presenting the live session's proof resumes the same session");
+  // Pass/mod authorization keys off the validated wallet: a member
+  // who is not a moderator is refused the mod loft.
+  const aMod = await authGet("/api/mod/queue", sess1.token, fixture.address);
+  ok(aMod.status === 403, "AUTH: mod queue refuses a validated member who is not a moderator (403)");
+  // Wrong-wallet binding: the header is a claim, the proof is evidence.
+  const aWrongWallet = await authGet("/api/me", sess1.token, strangerAddress);
+  ok(aWrongWallet.status === 401, "AUTH: X-Kingdom-Wallet not matching the proof's address is refused (401)");
+  const aNoWallet = await authGet("/api/me", sess1.token, null);
+  ok(aNoWallet.status === 401, "AUTH: a session proof without the wallet header is refused (401)");
+  // Forged signature: sign one message, present another (same key).
+  const forgedText = siwsText(fixture.address, { issuedAt: new Date(Date.now() - 1000) });
+  const forgedSig = crypto.sign(null, Buffer.from(forgedText, "utf8"), fixtureKey);
+  const forgedProof = {
+    messageBase64: Buffer.from(siwsText(fixture.address), "utf8").toString("base64"),
+    signatureBase64: forgedSig.toString("base64"),
+    publicKeyBase64: fixture.publicKeyBase64,
+  };
+  const aForged = await authGet("/api/me", Buffer.from(JSON.stringify(forgedProof)).toString("base64"), fixture.address);
+  ok(aForged.status === 401, "AUTH: a signature over a different message is refused (401)");
+  // Tampered key: a valid signature under a stranger's key, claiming
+  // the fixture address in the message.
+  const crossProof = makeProof(stranger.privateKey, strangerRaw, fixture.address);
+  const aCross = await authGet("/api/me", crossProof.token, fixture.address);
+  ok(aCross.status === 401, "AUTH: a proof whose key does not own the named address is refused (401)");
+  // Expired: expiry in the past (fresh issuedAt, negative TTL).
+  const expired = makeProof(fixtureKey, fixtureRaw, fixture.address, { ttlSec: -60 });
+  const aExpired = await authGet("/api/me", expired.token, fixture.address);
+  ok(aExpired.status === 401, "AUTH: an expired proof is refused (401)");
+  // Stale: issuedAt outside the B-6 freshness window.
+  const stale = makeProof(fixtureKey, fixtureRaw, fixture.address, { issuedAt: new Date(Date.now() - 10 * 60_000), ttlSec: 3600 });
+  const aStale = await authGet("/api/me", stale.token, fixture.address);
+  ok(aStale.status === 401, "AUTH: a proof issued outside the freshness window is refused (401)");
+  // No expiry: the B-6 immortal-proof shape.
+  const noExpiry = makeProof(fixtureKey, fixtureRaw, fixture.address, { omit: "expiry" });
+  const aNoExpiry = await authGet("/api/me", noExpiry.token, fixture.address);
+  ok(aNoExpiry.status === 401, "AUTH: a proof carrying no expirationTime is refused (401)");
+  // Cross-action replay: a proof minted for a forum action must not
+  // open a kingdom session (B-6 Request ID binding).
+  const forumProof = makeProof(fixtureKey, fixtureRaw, fixture.address, { requestId: "createThread" });
+  const aForum = await authGet("/api/me", forumProof.token, fixture.address);
+  ok(aForum.status === 401, "AUTH: a proof bound to a different action (Request ID) is refused (401)");
+  // Dev credentials are hard-off in the production shape.
+  const aDevBearer = await authGet("/api/me", "local:u_sess", fixture.address);
+  ok(aDevBearer.status === 401, "AUTH: Bearer local: dev credentials are refused when hooks are off (401)");
+  const aDevWallet = await authGet("/api/me", null, "wallet_host");
+  ok(aDevWallet.status === 401, "AUTH: seed-wallet header identity is refused when hooks are off (401)");
+  const aDevHook = await authPost("/api/dev/lapse", { user_id: "u_sess" }, sess1.token, fixture.address);
+  ok(aDevHook.status === 404, "AUTH: /api/dev/* hooks do not exist when hooks are off (404 behind a valid session)");
+  // WS: the session binds at upgrade; the seeded demo flow runs
+  // end-to-end over it (subscribe, seeded history visible, post).
+  class AuthedWs extends WsTest {
+    async connectRaw(headers) {
+      const key = crypto.randomBytes(16).toString("base64");
+      this.socket = net.connect(AUTH_PORT, "127.0.0.1");
+      await new Promise((resolve, reject) => {
+        this.socket.once("connect", resolve);
+        this.socket.once("error", reject);
+      });
+      const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("");
+      this.buf = Buffer.alloc(0);
+      this.handshook = false;
+      this.socket.on("data", (chunk) => {
+        this.buf = Buffer.concat([this.buf, chunk]);
+        if (!this.handshook) {
+          const idx = this.buf.indexOf("\r\n\r\n");
+          if (idx === -1) return;
+          const head = this.buf.subarray(0, idx).toString();
+          if (!head.includes("101")) throw new Error("handshake failed: " + head);
+          this.handshook = true;
+          this.buf = this.buf.subarray(idx + 4);
+          this.onReady?.();
+        }
+        this.drain();
+      });
+      await new Promise((resolve) => {
+        this.onReady = resolve;
+        this.socket.write(
+          `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${AUTH_PORT}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n${extra}\r\n`,
+        );
+      });
+      return this;
+    }
+  }
+  const aWs = await new AuthedWs().connectRaw({
+    authorization: `Bearer ${sess1.token}`, "x-kingdom-wallet": fixture.address,
+  });
+  aWs.send({ type: "subscribe", payload: { channel_ids: ["ch_general"] } });
+  await aWs.waitFor((f) => f.type === "presence", "auth ws presence snapshot");
+  ok(true, "AUTH: WS upgrade accepts the SIWS session and subscribes");
+  aWs.send({ type: "send", id: "c_auth_1", channel_id: "ch_general", payload: { body: "signed-session hello" } });
+  const aAck = await aWs.waitFor((f) => f.type === "ack" && f.payload.for_id === "c_auth_1", "auth ws ack");
+  ok(aAck.payload.message_id != null, "AUTH: the member session posts to #general (ack with message id)");
+  const aHist = await authGet("/api/history?channel_id=ch_general&limit=200", sess1.token, fixture.address);
+  ok(aHist.status === 200 && aHist.body.messages.some((m) => m.body === "signed-session hello" && m.author_id === "u_sess"),
+    "AUTH: the posted message is served in history under the wallet-bound identity");
+  aWs.close();
+  // Replay: a fresher proof supersedes the session; the spent proof
+  // must never mint a session again, even inside its window.
+  const sess2 = makeProof(fixtureKey, fixtureRaw, fixture.address);
+  const aMe3 = await authGet("/api/me", sess2.token, fixture.address);
+  ok(aMe3.status === 200 && aMe3.body.user_id === "u_sess",
+    "AUTH: a fresher proof establishes the wallet's new session");
+  const aReplay = await authGet("/api/me", sess1.token, fixture.address);
+  ok(aReplay.status === 401, "AUTH: the superseded session's proof is refused on re-presentation (replay, 401)");
+  const aMe4 = await authGet("/api/me", sess2.token, fixture.address);
+  ok(aMe4.status === 200, "AUTH: the live session's proof still resumes after the replay refusal");
+  // A stranger wallet: identity is the wallet — a free record is
+  // provisioned, and authorization follows it (reads open, posts and
+  // member channels closed).
+  const strangerProof = makeProof(stranger.privateKey, strangerRaw, strangerAddress);
+  const sMe = await authGet("/api/me", strangerProof.token, strangerAddress);
+  ok(sMe.status === 200 && sMe.body.member.role === "free" && sMe.body.user_id.startsWith("u_w"),
+    "AUTH: an unknown wallet signs in as a provisioned free identity bound to that wallet");
+  const sChans = await authGet("/api/channels", strangerProof.token, strangerAddress);
+  ok(sChans.status === 200 && !sChans.body.channels.some((c) => c.id === "ch_strategy"),
+    "AUTH: the provisioned free identity cannot read member-gated channels");
+  const sHist = await authGet("/api/history?channel_id=ch_general&limit=200", strangerProof.token, strangerAddress);
+  ok(sHist.status === 200 && sHist.body.messages.some((m) => m.body === "Morning. Round window opens soon — rigs ready?"),
+    "AUTH: the seeded demo flow serves seeded history to a real signed session");
+  const sMod = await authGet("/api/mod/queue", strangerProof.token, strangerAddress);
+  ok(sMod.status === 403, "AUTH: the provisioned free identity is refused the mod queue (403)");
+  authSrv.kill();
+
 
   // B-3: a deleted message's body is never served again — the
   // tombstone carries no body, in history or in resume replay.

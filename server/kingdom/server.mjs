@@ -1,14 +1,18 @@
-// Ore Kingdom — LOCAL contract backend (stage 3 of the 2026-11-26
-// autonomous run). Implements the pinned client contract
-// (goals/.../fable-build/CONTRACT.md) plus the INTEGRATION_MAP §3
-// TODO-CONTRACT read models, exactly as the Android host layer
-// (android/app/.../kingdom/KingdomTransport.kt) calls them.
+// Kingdom backend (stage 3 of the 2026-11-26 autonomous run;
+// production SIWS session auth added 2026-12-04). Implements the
+// pinned client contract (goals/.../fable-build/CONTRACT.md) plus
+// the INTEGRATION_MAP §3 TODO-CONTRACT read models, exactly as the
+// Android host layer (android/app/.../kingdom/KingdomTransport.kt)
+// calls them.
 //
-// LOCAL PROOF ONLY: in-memory state, seeded fixtures, a stub
-// identity rule (see README.md). No deployment, no persistence,
-// no payment / signing / money shape of any kind (CONTRACT.md §8).
-// Zero dependencies: node:http + a hand-rolled RFC 6455 server,
-// mirroring the client's hand-rolled WsClient.
+// Identity: production shape is a SIWS session (auth.mjs — the host
+// wrapper's verification, mirrored; B-6 discipline preserved). The
+// KINGDOM_DEV_HOOKS=1 stub identity remains for local rigs only and
+// is hard-off in any default boot. State is in-memory seeded;
+// nothing is deployed anywhere by this file. No payment / signing /
+// money shape of any kind (CONTRACT.md §8). Zero dependencies:
+// node:http + a hand-rolled RFC 6455 server, mirroring the client's
+// hand-rolled WsClient.
 //
 // Config (environment): KINGDOM_PORT (default 8799),
 // KINGDOM_HOST (default 0.0.0.0 — the Android emulator reaches the
@@ -17,6 +21,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import { computeSpotlightState } from "./spotlight.mjs";
+import { verifySiwsProof, decodeBearerProof, createSessionStore, SESSION_ACTION } from "./auth.mjs";
 
 const SEARCH_RESULT_CAP = 50;
 const PORT = Number(process.env.KINGDOM_PORT ?? 8799);
@@ -48,6 +53,11 @@ seedUser("u_mod", "Mod Mara", "member", { founding: true, moderator: true, walle
 seedUser("u_op", "Operator Ola", "operator", { wallet: "wallet_op" });
 seedUser("u_free", "Free Fran", "free", { wallet: "wallet_free" });
 seedUser("u_spammer", "Spammy Pete", "member", { wallet: "wallet_spam" });
+// u_sess carries a REAL wallet address — the auth-test fixture
+// identity (fixtures/auth-test-identity.json, a TEST-ONLY keypair
+// that holds nothing) — so the production SIWS session path can be
+// exercised end-to-end against a seeded member.
+seedUser("u_sess", "Session Sue", "member", { wallet: "5cVgvHZkB8GBW5Md4RiAnj3yeYJE8uKqJvNV5YQXSv7T" });
 
 const channels = [
   { id: "ch_announcements", category: "TOWN CRIER", name: "announcements", kind: "text", slowmode_sec: 0, min_role_read: "free", min_role_post: "house", position: 0 },
@@ -148,23 +158,86 @@ function snapshotOf(m) {
   };
 }
 
-/* ============================ identity (stub) =========================== */
-// LOCAL ONLY, and only under KINGDOM_DEV_HOOKS=1 (B-2): `Authorization:
-// Bearer local:<user_id>` or an X-Kingdom-Wallet header matching a seed
-// wallet selects the user; anything else falls back to u_host. Never a
-// production auth shape. Without the flag there is no identity rule at
-// all: callerOf returns null and every surface fails closed (HTTP 401,
-// WS upgrade refused) — no stub identity, no default user. The
-// production identity mechanism rides the host's SIWS and is out of
-// scope for this local backend.
+/* ================================ identity ================================ */
+// Two shapes, exactly one live per boot:
+//
+// DEV STUB — only under KINGDOM_DEV_HOOKS=1 (B-2): `Authorization:
+// Bearer local:<user_id>` or an X-Kingdom-Wallet header matching a
+// seed wallet selects the user; anything else falls back to u_host.
+// Local rigs only; the flag is never a default, and with it unset
+// these credentials are refused like any other forgery (the auth
+// tests pin this).
+//
+// PRODUCTION — a SIWS session (auth.mjs): the Bearer slot carries
+// the app's SIWS proof (the HostApi.siwsIdentity object, base64'd
+// for header carriage), minted with Request ID = SESSION_ACTION.
+// It is verified under the host wrapper's requireSiwsIdentity
+// checks (signature, canonical form, wallet binding, mandatory
+// expiry, B-6 freshness) and establishes at most one server-side
+// session (consumed-proof ledger: no replay). The X-Kingdom-Wallet
+// header the transport also sends must equal the proof's verified
+// address — the header is a claim, the proof is the evidence.
+// Authorization (entitlements, pass checks, moderation) keys off
+// the user record bound to that validated wallet.
+
+const sessions = createSessionStore();
+
+// Resolve the user record for a validated wallet. A seed wallet
+// match wins; otherwise the wallet IS the identity (CONTRACT §1
+// binds the connection to the caller's wallet identity) and a free
+// record is provisioned for it — pass state can only ever attach
+// to the wallet-keyed record from here.
+function userForWallet(wallet) {
+  for (const u of users.values()) if (u.wallet === wallet) return u;
+  const id = "u_w" + crypto.createHash("sha256").update(wallet).digest("hex").slice(0, 12);
+  const user = {
+    id,
+    displayName: `${wallet.slice(0, 4)}…${wallet.slice(-4)}`,
+    role: "free",
+    founding: false,
+    moderator: false,
+    wallet,
+    lapsed: false,
+    banned: false,
+  };
+  users.set(id, user);
+  presence.set(id, { state: "offline", activity: null, invisible: false });
+  return user;
+}
+
+function productionCaller(req) {
+  const authz = req.headers["authorization"] ?? "";
+  const m = /^Bearer (.+)$/.exec(authz);
+  if (!m) return null;
+  const proof = decodeBearerProof(m[1]);
+  if (!proof) return null;
+  let verified;
+  try {
+    verified = verifySiwsProof(proof, { action: SESSION_ACTION });
+  } catch (err) {
+    // Refusal detail is server-side only; the wire gets a plain 401.
+    console.error("kingdom auth refused:", err.code ?? err.message);
+    return null;
+  }
+  const headerWallet = req.headers["x-kingdom-wallet"];
+  if (!headerWallet || headerWallet !== verified.address) return null;
+  const user = userForWallet(verified.address);
+  const session = sessions.establish(verified, user.id);
+  if (!session) return null; // a spent proof minting a second session: replay
+  req.kingdomSession = session;
+  return user;
+}
+
 function callerOf(req) {
-  if (!DEV_HOOKS) return null;
-  const auth = req.headers["authorization"] ?? "";
-  const m = /^Bearer local:(.+)$/.exec(auth);
-  if (m && users.has(m[1])) return users.get(m[1]);
-  const wallet = req.headers["x-kingdom-wallet"];
-  if (wallet) for (const u of users.values()) if (u.wallet === wallet) return u;
-  return users.get("u_host");
+  if (DEV_HOOKS) {
+    const auth = req.headers["authorization"] ?? "";
+    const m = /^Bearer local:(.+)$/.exec(auth);
+    if (m && users.has(m[1])) return users.get(m[1]);
+    const wallet = req.headers["x-kingdom-wallet"];
+    if (wallet) for (const u of users.values()) if (u.wallet === wallet) return u;
+    return users.get("u_host");
+  }
+  return productionCaller(req);
 }
 
 /* ============================ entitlements ============================== */
@@ -653,6 +726,14 @@ function relayAllowed(sock) {
 }
 
 function handleClientFrame(sock, text) {
+  // A production session never outlives its proof: once the session
+  // expires the connection's identity is gone, whatever the socket
+  // still believes. (Dev-stub connections carry no session.)
+  if (sock.session && Date.now() >= sock.session.expiresAtMs) {
+    sock.send(errorFrame(null, "session_expired", "the session has expired; sign in again"));
+    sock.close?.();
+    return;
+  }
   if (Buffer.byteLength(text, "utf8") > MAX_WS_FRAME_BYTES) {
     sock.send(errorFrame(null, "message_too_large", "frame exceeds the size cap"));
     return;
@@ -818,9 +899,13 @@ server.on("upgrade", (req, socket, head) => {
   );
   const sock = {
     user,
+    session: req.kingdomSession ?? null,
     subs: new Set(),
     send(obj) {
       try { socket.write(encodeFrame(JSON.stringify(obj))); } catch { /* closed */ }
+    },
+    close() {
+      try { socket.end(); } catch { /* closed */ }
     },
   };
   sockets.add(sock);
@@ -858,5 +943,5 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`kingdom local backend listening on ${HOST}:${PORT} (ws at /ws)`);
+  console.log(`kingdom backend listening on ${HOST}:${PORT} (ws at /ws; identity: ${DEV_HOOKS ? "DEV STUB (KINGDOM_DEV_HOOKS=1)" : "SIWS session"})`);
 });
