@@ -1,82 +1,56 @@
 # Ore Kingdom — client-as-home SURFACE PROOF (branch client-as-home-2026-12-04).
 #
-# A proof lane, not a build gate: installs a debug APK — either built
-# from this ref or downloaded from an earlier android-native run
-# (input apk_run_id) — launches it through the LAUNCHER intent on the
-# API 35 emulator against the local contract backend, and captures the
-# first screen + a navigation walk (screenshots + UI dumps) proving
-# which surface is the app's face. Exists because a binary's CONTENTS
-# were once delivered as proof of its behaviour; they are not.
+# A proof lane, not a build gate: installs a debug APK, launches it
+# through the LAUNCHER intent on the API 35 emulator against the
+# local contract backend, and captures the first screen + a
+# navigation walk (screenshots + UI dumps) proving which surface is
+# the app's face. Exists because a binary's CONTENTS were once
+# delivered as proof of its behaviour; they are not.
 #
-# Dispatch examples:
-#   before (main's APK, forum face):  apk_run_id=<main build run>, expect_face=forum,  label=before-main
-#   after  (branch APK, client face): apk_run_id=<branch build run>, expect_face=client, label=after-branch
+# Two legs in one run, both testing APKs built by android-native:
+#   before-main   — main's build (run 47256447585, head 908d287):
+#                   the launcher is expected to open the FORUM.
+#   after-branch  — this branch's build (run 47459621122):
+#                   the launcher is expected to open the CLIENT.
+# (workflow_dispatch cannot target a workflow that lives only on a
+# non-default branch, so this lane fires on pushes to this branch.)
 
 name: Client-as-home surface proof
 
 on:
+  push:
+    branches: [client-as-home-2026-12-04]
+    paths:
+      - ".github/workflows/client-home-surface-proof.yml"
+      - "android/ci/client-home-proof.sh"
   workflow_dispatch:
-    inputs:
-      apk_run_id:
-        description: "Run id of an android-native run whose APK artifact to test (blank = build from this ref)"
-        required: false
-        default: ""
-      expect_face:
-        description: "Which surface the launcher is expected to open"
-        required: true
-        type: choice
-        options: [client, forum]
-        default: client
-      label:
-        description: "Evidence artifact label"
-        required: true
-        default: "after-branch"
 
 permissions:
   contents: read
   actions: read
 
 jobs:
-  surface-proof:
-    name: Surface proof (${{ inputs.label }})
+  before-main:
+    name: Surface proof — BEFORE (main APK, forum face expected)
     runs-on: ubuntu-latest
+    env:
+      APK_RUN_ID: "47256447585"
+      EXPECT_FACE: forum
+      LABEL: before-main
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download APK from an earlier build run
-        if: inputs.apk_run_id != ''
+      - name: Download main's APK from its build run
         uses: actions/download-artifact@v4
         with:
           name: ore-kingdom-native-debug-apk
-          run-id: ${{ inputs.apk_run_id }}
+          run-id: ${{ env.APK_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: apk-under-test
-
-      - uses: actions/setup-java@v4
-        if: inputs.apk_run_id == ''
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: gradle/actions/setup-gradle@v4
-        if: inputs.apk_run_id == ''
-        with:
-          gradle-version: "8.11.1"
-
-      - name: Build debug APK from this ref
-        if: inputs.apk_run_id == ''
-        working-directory: android
-        run: |
-          gradle :app:assembleDebug --stacktrace
-          mkdir -p "$GITHUB_WORKSPACE/apk-under-test"
-          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/apk-under-test/app-debug.apk"
-
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-
       - name: Surface proof on the emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -85,12 +59,49 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 2048
-          script: bash android/ci/client-home-proof.sh "$GITHUB_WORKSPACE/apk-under-test/app-debug.apk" "$GITHUB_WORKSPACE/evidence" "$GITHUB_WORKSPACE/server/kingdom" "${{ inputs.expect_face }}"
-
+          script: bash android/ci/client-home-proof.sh "$GITHUB_WORKSPACE/apk-under-test/app-debug.apk" "$GITHUB_WORKSPACE/evidence" "$GITHUB_WORKSPACE/server/kingdom" "${{ env.EXPECT_FACE }}"
       - name: Upload surface evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: surface-proof-${{ inputs.label }}
+          name: surface-proof-${{ env.LABEL }}
+          path: evidence
+          if-no-files-found: warn
+
+  after-branch:
+    name: Surface proof — AFTER (branch APK, client face expected)
+    runs-on: ubuntu-latest
+    env:
+      APK_RUN_ID: "47459621122"
+      EXPECT_FACE: client
+      LABEL: after-branch
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the branch APK from its build run
+        uses: actions/download-artifact@v4
+        with:
+          name: ore-kingdom-native-debug-apk
+          run-id: ${{ env.APK_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: apk-under-test
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Surface proof on the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -memory 2048
+          script: bash android/ci/client-home-proof.sh "$GITHUB_WORKSPACE/apk-under-test/app-debug.apk" "$GITHUB_WORKSPACE/evidence" "$GITHUB_WORKSPACE/server/kingdom" "${{ env.EXPECT_FACE }}"
+      - name: Upload surface evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surface-proof-${{ env.LABEL }}
           path: evidence
           if-no-files-found: warn
