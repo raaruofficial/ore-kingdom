@@ -98,13 +98,74 @@ adb install -r "$APK" | tee "$EVIDENCE/install.txt" || fail "APK install failed"
 adb shell pm clear "$PKG" > /dev/null 2>&1 || true
 adb logcat -c > /dev/null 2>&1 || true
 
+# --- device security: the mock wallet's keystore key REQUIRES user
+# authentication, which Android refuses without a secure lock screen
+# (proven the hard way in proof run 47469231929: the mock crashed at
+# authorize with "Secure lock screen must be enabled to create keys
+# requiring user authentication"). The estate wallet rig sets a PIN
+# for exactly this reason; mirror it, plus its best-effort fingerprint
+# enrollment on the emulator's virtual sensor.
+DEVICE_PIN="1234"
+adb shell locksettings set-pin "$DEVICE_PIN" > "$EVIDENCE/locksettings.txt" 2>&1 || true
+if adb shell locksettings verify --old "$DEVICE_PIN" > /dev/null 2>&1; then
+  ok "device PIN set (the mock wallet's keystore requirement)"
+else
+  fail "device PIN could not be set/verified — the mock wallet will crash at authorize"
+fi
+enroll_fingerprint() {
+  adb shell am start -a android.settings.SECURITY_SETTINGS > /dev/null 2>&1 || true
+  sleep 3
+  local i
+  for i in 1 2 3 4 5 6; do
+    dump_ui fp
+    if grep -q "Fingerprint" "$EVIDENCE/fp.xml"; then
+      tap_text fp "Fingerprint" || return 1
+      sleep 2
+      break
+    fi
+    adb shell input swipe 540 1800 540 900 300 > /dev/null 2>&1 || true
+    sleep 1
+  done
+  dump_ui fp
+  if grep -q "PIN\|password" "$EVIDENCE/fp.xml" && ! grep -q "Fingerprint" "$EVIDENCE/fp.xml"; then
+    adb shell input text "$DEVICE_PIN" > /dev/null 2>&1 || true
+    adb shell input keyevent 66 > /dev/null 2>&1 || true
+    sleep 2
+    dump_ui fp
+  fi
+  if grep -q "Add a fingerprint" "$EVIDENCE/fp.xml"; then
+    tap_text fp "Add a fingerprint" || tap_text fp "Fingerprint" || true
+    sleep 2
+  fi
+  local t
+  for t in $(seq 1 12); do
+    adb emu finger touch 1 > /dev/null 2>&1 || true
+    sleep 1
+    dump_ui fp
+    if grep -q "Fingerprint added\|Done" "$EVIDENCE/fp.xml"; then
+      tap_text fp "Done" || true
+      return 0
+    fi
+  done
+  return 1
+}
+if enroll_fingerprint; then
+  note "fingerprint enrolled (emulator virtual sensor)"
+else
+  note "fingerprint enrollment did not complete (best-effort; the PIN-secured path is the requirement)"
+fi
+adb shell input keyevent 3 > /dev/null 2>&1 || true
+sleep 1
+
 # --- unlock the mock wallet (its Authenticate gate) -----------------------
 adb shell am start -W -n "$MOCK/.MainActivity" > "$EVIDENCE/mock-start.txt" 2>&1 || true
 sleep 4
 dump_ui mock-00
 if tap_text mock-00 "AUTHENTICATE" || tap_text mock-00 "Authenticate"; then
   note "mock wallet Authenticate tapped"
-  sleep 3
+  sleep 2
+  adb emu finger touch 1 > /dev/null 2>&1 || true
+  sleep 2
   dump_ui mock-01
 else
   note "no Authenticate control on the mock's first screen (see mock-00.xml)"
@@ -184,7 +245,11 @@ for i in $(seq 1 30); do
     continue
   fi
   if echo "$RA" | grep -q "$PKG"; then
-    if grep -q "Connect wallet & sign in" "$EVIDENCE/loop-$i.xml"; then
+    if grep -q "Wallet connection failed" "$EVIDENCE/loop-$i.xml"; then
+      note "app reports 'Wallet connection failed' (round $i) — terminal for this attempt"
+      break
+    fi
+    if grep -q "Connect wallet" "$EVIDENCE/loop-$i.xml"; then
       note "sign-in screen still showing its connect control (round $i)"
       continue
     fi
@@ -196,7 +261,7 @@ done
 note "mock sheets approved: $APPROVALS"
 dump_ui 06-after-signin
 shot 06-after-signin
-if grep -q "skr name" "$EVIDENCE/06-after-signin.xml"; then
+if grep -q "Seeker-native community" "$EVIDENCE/06-after-signin.xml"; then
   note "production forum verdict for the test wallet recorded: .skr gate refusal (expected — the fixture wallet holds no .skr name)"
 fi
 
