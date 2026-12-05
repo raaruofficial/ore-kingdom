@@ -1,12 +1,13 @@
 package com.raaru.orekingdom.kingdom
 
-import android.util.Base64
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.Executors
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -41,8 +42,25 @@ class WsClient(
     @Volatile private var socket: Socket? = null
     @Volatile private var output: BufferedOutputStream? = null
     @Volatile private var closedByUs = false
+    @Volatile private var opened = false
 
-    val isOpen: Boolean get() = socket?.isConnected == true && socket?.isClosed == false && output != null
+    /**
+     * All post-handshake writes run on this single writer thread —
+     * NEVER on the caller's thread. Root cause of the in-app posting
+     * defect (pinned by the 2026-12-04 instrumented proof): callers
+     * (the session, the composer) live on the Android main thread,
+     * where the platform's network policy throws
+     * NetworkOnMainThreadException for socket writes; the old
+     * sendFrame caught that exception and returned false, so every
+     * subscribe/send/typing frame died silently while the socket —
+     * connected and read on its own IO thread — looked healthy.
+     * FIFO single thread: frame order is preserved exactly.
+     */
+    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "kingdom-ws-writer").apply { isDaemon = true }
+    }
+
+    val isOpen: Boolean get() = opened && socket?.isConnected == true && socket?.isClosed == false && output != null
 
     /** Blocking connect + read loop. Call on a background thread; returns when the connection ends. */
     fun run() {
@@ -93,7 +111,7 @@ class WsClient(
             output = out
 
             val keyBytes = ByteArray(16).also { random.nextBytes(it) }
-            val key = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
+            val key = Base64.getEncoder().encodeToString(keyBytes)
             val request = buildString {
                 append("GET ").append(path).append(" HTTP/1.1\r\n")
                 append("Host: ").append(host).append(':').append(port).append("\r\n")
@@ -124,6 +142,7 @@ class WsClient(
             }
 
             sock.soTimeout = 0
+            opened = true
             listener.onOpen()
             val assembler = WsFrameAssembler()
             val chunk = ByteArray(16 * 1024)
@@ -134,7 +153,7 @@ class WsClient(
                 for (frame in assembler.feed(chunk, 0, read)) {
                     when (frame) {
                         is WsFrame.Text -> listener.onMessage(frame.text)
-                        is WsFrame.Ping -> sendFrame(WsCodec.OP_PONG, frame.payload)
+                        is WsFrame.Ping -> writeFrameNow(WsCodec.OP_PONG, frame.payload)
                         is WsFrame.Close -> {
                             closeReason = "server close ${frame.code} ${frame.reason}".trim()
                             return
@@ -146,6 +165,8 @@ class WsClient(
         } catch (e: Exception) {
             failure = e
         } finally {
+            opened = false
+            writeExecutor.shutdown()
             try { socket?.close() } catch (_: Exception) {
             }
             socket = null
@@ -160,10 +181,32 @@ class WsClient(
         }
     }
 
-    /** Sends one text frame. Returns false when the connection is not open. */
-    fun send(text: String): Boolean = sendFrame(WsCodec.OP_TEXT, text.toByteArray(Charsets.UTF_8))
+    /**
+     * Queues one text frame for the writer thread (see [writeExecutor]
+     * for why the write must not happen here). Returns false when the
+     * connection is not open; true means the frame is queued in
+     * order. A write that fails on the writer thread closes the
+     * socket, which surfaces the failure through the read loop and
+     * the listener — a broken pipe can no longer fail silently.
+     */
+    fun send(text: String): Boolean {
+        if (!isOpen) return false
+        val payload = text.toByteArray(Charsets.UTF_8)
+        return try {
+            writeExecutor.execute {
+                if (!writeFrameNow(WsCodec.OP_TEXT, payload)) {
+                    try { socket?.close() } catch (_: Exception) {
+                    }
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false // writer already shut down: the client is closing
+        }
+    }
 
-    private fun sendFrame(opcode: Int, payload: ByteArray): Boolean {
+    /** Direct blocking write — background threads only (read loop, writer). */
+    private fun writeFrameNow(opcode: Int, payload: ByteArray): Boolean {
         val out = output ?: return false
         val maskKey = ByteArray(4).also { random.nextBytes(it) }
         val frame = WsCodec.encodeFrame(opcode, payload, maskKey)
@@ -180,16 +223,9 @@ class WsClient(
 
     fun close() {
         closedByUs = true
-        val out = output
-        if (out != null) {
-            try {
-                val maskKey = ByteArray(4).also { random.nextBytes(it) }
-                synchronized(writeLock) {
-                    out.write(WsCodec.encodeClose(1000, "", maskKey))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-            }
+        opened = false
+        if (output != null) {
+            writeFrameNow(WsCodec.OP_CLOSE, byteArrayOf(0x03, 0xE8.toByte()))
         }
         try { socket?.close() } catch (_: Exception) {
         }
