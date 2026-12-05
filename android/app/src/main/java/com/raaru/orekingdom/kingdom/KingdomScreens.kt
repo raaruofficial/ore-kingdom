@@ -1,5 +1,6 @@
 package com.raaru.orekingdom.kingdom
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +21,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import com.raaru.orekingdom.MainActivity
 import com.raaru.orekingdom.channel.ChannelComposer
 import com.raaru.orekingdom.channel.ChannelScreen
 import com.raaru.orekingdom.channel.SearchStatus
@@ -83,6 +86,14 @@ fun KingdomRoot(session: KingdomSession) {
     val spotlight by session.store.spotlight.collectAsState()
     val entitlements by session.store.entitlements.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    // The forum's one door (client-as-home, 2026-12-04): the client is
+    // the app's face; MainActivity (the forum client) stays reachable
+    // as its own destination from the Profile nav.
+    fun openForum() {
+        context.startActivity(Intent(context, MainActivity::class.java))
+    }
 
     var route by rememberSaveable { mutableStateOf(KingdomRoutes.SHELL) }
     var profileUserId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -148,7 +159,8 @@ fun KingdomRoot(session: KingdomSession) {
             KingdomRoutes.PROFILE -> KingdomSecondaryScaffold(
                 title = "Profile",
                 onBack = { route = KingdomRoutes.SHELL },
-                nav = secondaryNav(entitlements?.capabilities?.modLoft == true) { route = it },
+                nav = secondaryNav(entitlements?.capabilities?.modLoft == true) { route = it } +
+                    ("Forum" to { openForum() }),
             ) {
                 val uid = profileUserId
                 if (uid == null) {

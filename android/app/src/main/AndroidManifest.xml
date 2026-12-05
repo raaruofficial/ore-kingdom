@@ -13,8 +13,23 @@
         android:theme="@style/Theme.OreKingdom"
         android:usesCleartextTraffic="false">
 
+        <!-- Forum client host. No longer the launcher (client-as-home,
+             2026-12-04): the Discord-framework client below is the app's
+             opening face; the forum stays reachable from inside the
+             client shell (Profile -> Forum) and still hosts the
+             crash-recovery card. -->
         <activity
             android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Discord-framework client host (INTEGRATION_MAP §5) and,
+             since the client-as-home change of 2026-12-04, the app's
+             LAUNCHER: the Discord-class client is the product's opening
+             face (owner directive of 2026-11-26). -->
+        <activity
+            android:name=".kingdom.KingdomActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:windowSoftInputMode="adjustResize">
@@ -23,14 +38,5 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- Discord-framework client host (INTEGRATION_MAP §5). Not a
-             launcher: MainActivity remains the entry point of record
-             for the sealed build; this activity is started explicitly. -->
-        <activity
-            android:name=".kingdom.KingdomActivity"
-            android:exported="false"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

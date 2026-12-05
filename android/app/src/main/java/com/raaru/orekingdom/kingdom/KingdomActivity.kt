@@ -10,10 +10,13 @@ import com.raaru.orekingdom.OreKingdomApp
 
 /**
  * Host activity for the Discord-framework client (:fable-client),
- * wired per INTEGRATION_MAP §2.2/§5. MainActivity (the forum client)
- * stays the launcher and is untouched; this activity is the kingdom
- * shell's entry point. The session credential is the app's existing
- * session token; the wallet header carries the signed-in wallet.
+ * wired per INTEGRATION_MAP §2.2/§5. This activity is the app's
+ * LAUNCHER and opening face (client-as-home, 2026-12-04; owner
+ * directive of 2026-11-26): the Discord-class client is the product's
+ * front door. MainActivity (the forum client) remains reachable from
+ * inside this shell (Profile -> Forum). The session credential is
+ * the app's existing session token; the wallet header carries the
+ * signed-in wallet.
  */
 class KingdomActivity : ComponentActivity() {
 
