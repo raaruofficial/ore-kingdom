@@ -208,9 +208,6 @@ class KingdomTransport(
      * "Sending…" forever — neither failed nor resent.
      */
     private fun socketGone(client: WsClient?) {
-        // TEMP DIAGNOSTIC (P2 proof follow-up): why in-app sends do not
-        // land on a live socket. Remove once the cause is pinned.
-        android.util.Log.i("KingdomWs", "socketGone clientMatch=${client != null && wsClient === client} wasConnected=${_connected.value}")
         if (client != null && wsClient === client) wsClient = null
         if (_connected.value) {
             _connected.value = false
@@ -224,10 +221,8 @@ class KingdomTransport(
             var backoffMs = 1_000L
             while (isActive) {
                 var thisClient: WsClient? = null
-                android.util.Log.i("KingdomWs", "connect attempt -> ${wsUrl()}")
                 val client = WsClient(wsUrl(), authHeaders(), object : WsClient.Listener {
                     override fun onOpen() {
-                        android.util.Log.i("KingdomWs", "socket open")
                         _connected.value = true
                         backoffMs = 1_000L
                         _frames.tryEmit(KingdomInbound.Connected)
@@ -258,13 +253,7 @@ class KingdomTransport(
     }
 
     /** Writes one raw frame; false when the socket is down (callers treat sends as retryable). */
-    override fun sendRaw(frame: String): Boolean {
-        // TEMP DIAGNOSTIC (P2 proof follow-up) — see socketGone.
-        val client = wsClient
-        val result = client?.send(frame) ?: false
-        android.util.Log.i("KingdomWs", "sendRaw len=${frame.length} hasClient=${client != null} clientOpen=${client?.isOpen} -> $result :: ${frame.take(90)}")
-        return result
-    }
+    override fun sendRaw(frame: String): Boolean = wsClient?.send(frame) ?: false
 
     internal fun dispatch(text: String) {
         val envelope = try {
