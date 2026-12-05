@@ -125,6 +125,20 @@ class ChannelOutbox(
         updated
     }
 
+    /**
+     * Manual retry (P2): the user tapped a failed entry — its attempt
+     * budget starts over. The idempotency key is unchanged, so a send
+     * the server actually received is still deduped server-side.
+     * Returns false if the key is unknown.
+     */
+    fun resetAttempts(idempotencyKey: String): Boolean = synchronized(lock) {
+        val index = queue.indexOfFirst { it.idempotencyKey == idempotencyKey }
+        if (index < 0) return false
+        queue[index] = queue[index].copy(attempts = 0)
+        commit()
+        true
+    }
+
     /** The server acked this key (`ack.for_id`). Removes the entry; returns false if unknown. */
     fun ack(idempotencyKey: String): Boolean = remove(idempotencyKey)
 

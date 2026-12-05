@@ -24,6 +24,7 @@ internal object OreComponentCopy {
     const val Stale = "STALE"
     const val Queued = "QUEUED, NOT SENT"
     const val Sending = "Sending…"
+    const val Failed = "FAILED TO SEND — TAP TO RETRY"
     const val Edited = "edited"
     const val Tombstone = "Message deleted"
     const val StageReserved = "Coming later"

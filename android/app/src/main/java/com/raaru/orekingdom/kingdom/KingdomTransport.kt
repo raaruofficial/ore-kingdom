@@ -197,11 +197,30 @@ class KingdomTransport(
 
     /* ---- Connection management ---- */
 
+    /**
+     * The socket is gone (server close frame, TCP failure, refused
+     * upgrade): run the SAME teardown the reconnect loop's tail runs —
+     * drop the client so [sendRaw] stops writing into a dead socket,
+     * mark disconnected, and tell the session layer exactly once.
+     * Before P2 these listener callbacks were no-ops: a failure the
+     * socket reported was swallowed, `_connected` could stay true
+     * over a dead connection, and unacked outbox entries sat in
+     * "Sending…" forever — neither failed nor resent.
+     */
+    private fun socketGone(client: WsClient?) {
+        if (client != null && wsClient === client) wsClient = null
+        if (_connected.value) {
+            _connected.value = false
+            _frames.tryEmit(KingdomInbound.Disconnected)
+        }
+    }
+
     /** Starts the reconnect loop (jittered backoff, 1s → 30s cap, per INTEGRATION_MAP §3.3). */
     override fun start(scope: CoroutineScope) {
         scope.launch(Dispatchers.IO) {
             var backoffMs = 1_000L
             while (isActive) {
+                var thisClient: WsClient? = null
                 val client = WsClient(wsUrl(), authHeaders(), object : WsClient.Listener {
                     override fun onOpen() {
                         _connected.value = true
@@ -211,16 +230,19 @@ class KingdomTransport(
 
                     override fun onMessage(text: String) = dispatch(text)
 
-                    override fun onClosed(reason: String) = Unit
-                    override fun onFailure(error: Exception) = Unit
+                    override fun onClosed(reason: String) = socketGone(thisClient)
+                    override fun onFailure(error: Exception) = socketGone(thisClient)
                 })
+                thisClient = client
                 wsClient = client
                 try {
                     client.run()
                 } catch (_: Exception) {
                     // run() reports through the listener contract; a throw here is a dead connection.
                 }
-                wsClient = null
+                if (wsClient === client) wsClient = null
+                // The listener may already have run this teardown
+                // (socketGone); the guard keeps Disconnected single-shot.
                 val wasConnected = _connected.value
                 _connected.value = false
                 if (wasConnected) _frames.tryEmit(KingdomInbound.Disconnected)

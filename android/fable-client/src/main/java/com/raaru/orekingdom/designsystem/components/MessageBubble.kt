@@ -24,7 +24,7 @@ import androidx.compose.ui.semantics.Role
 import com.raaru.orekingdom.designsystem.tokens.OreTheme
 
 /** Delivery state of a message as known to the client. */
-enum class OreMessageDelivery { Delivered, Sending, Queued }
+enum class OreMessageDelivery { Delivered, Sending, Queued, Failed }
 
 /** Aggregate reaction state for one emoji. */
 @Immutable
@@ -126,6 +126,11 @@ fun MessageBubble(
                             )
                             OreMessageDelivery.Queued -> OreChip(
                                 text = OreComponentCopy.Queued,
+                                content = colors.message.queued.content,
+                                container = colors.message.queued.container,
+                            )
+                            OreMessageDelivery.Failed -> OreChip(
+                                text = OreComponentCopy.Failed,
                                 content = colors.message.queued.content,
                                 container = colors.message.queued.container,
                             )

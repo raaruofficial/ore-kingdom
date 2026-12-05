@@ -110,6 +110,8 @@ fun ChannelScreen(
     onMessageSelected: (messageId: String) -> Unit = {},
     onLoadOlder: () -> Unit = {},
     onRetry: () -> Unit = {},
+    /** Tap on a FAILED own row: manual retry of that outbox entry, by idempotency key. */
+    onRetryMessage: (idempotencyKey: String) -> Unit = {},
     composer: @Composable () -> Unit = {},
 ) {
     val space = OreTheme.space
@@ -172,6 +174,7 @@ fun ChannelScreen(
                             onReactionToggle = onReactionToggle,
                             onMediaOpen = onMediaOpen,
                             onMessageSelected = onMessageSelected,
+                            onRetryMessage = onRetryMessage,
                         )
                     }
                     if (state.typists.isNotEmpty()) {
@@ -191,6 +194,7 @@ private fun ChannelMessageRow(
     onReactionToggle: (String, String) -> Unit,
     onMediaOpen: (String, String) -> Unit,
     onMessageSelected: (String) -> Unit,
+    onRetryMessage: (String) -> Unit = {},
 ) {
     val pending = message.own && message.delivery != OreMessageDelivery.Delivered
     Column(
@@ -199,6 +203,18 @@ private fun ChannelMessageRow(
     ) {
         when {
             message.deleted -> TombstoneRow(kind = OreTombstoneKind.Deleted)
+            pending && message.delivery == OreMessageDelivery.Failed -> MessageBubble(
+                authorName = message.authorName,
+                authorRole = message.authorRole,
+                body = message.body,
+                timestamp = message.timestamp,
+                modifier = Modifier.fillMaxWidth()
+                    .clickable { onRetryMessage(message.localKey ?: message.id) },
+                own = true,
+                delivery = OreMessageDelivery.Failed,
+                founding = message.founding,
+                moderator = message.moderator,
+            )
             pending && message.delivery == OreMessageDelivery.Queued -> QueuedMessage(
                 authorName = message.authorName,
                 authorRole = message.authorRole,

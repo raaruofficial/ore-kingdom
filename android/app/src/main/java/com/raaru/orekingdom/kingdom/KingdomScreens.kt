@@ -407,6 +407,7 @@ private fun ChannelHost(
         onMessageSelected = { selectedMessageId = it },
         onLoadOlder = { session.loadOlder(channel.id) },
         onRetry = { session.retryChannel(channel.id) },
+        onRetryMessage = { key -> session.retryOutboxEntry(key) },
         composer = {
             Column {
                 Row(

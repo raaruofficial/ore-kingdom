@@ -119,6 +119,86 @@ class ChannelSendControllerTest {
         assertEquals(listOf("k1", "k2", "k1", "k2"), rig.transmitted.map { it.idempotencyKey })
     }
 
+    /** Clock-controlled rig for the P2 staleness/failure pins. */
+    private class ClockRig {
+        var now = 1_000_000L
+        val transmitted = mutableListOf<OutboxEntry>()
+        private val keys = generateSequence(1) { it + 1 }.map { "k$it" }.iterator()
+        val outbox = ChannelOutbox(
+            keyFactory = { keys.next() },
+            now = { "2026-12-04T00:00:00Z" },
+        )
+        val controller = ChannelSendController(
+            outbox = outbox,
+            transmit = { transmitted += it },
+            onSendAck = { },
+            nowMs = { now },
+        )
+    }
+
+    @Test
+    fun drainRecoversAnInFlightEntryWhoseAttemptWentStale() {
+        // P2: an attempt transmitted long ago with no ack was lost
+        // with its socket. drain() must re-transmit it (same key) —
+        // before the fix, drain skipped in-flight keys forever.
+        val rig = ClockRig()
+        rig.controller.submit("ch", "a", online = true)
+        assertEquals(1, rig.transmitted.size)
+        rig.now += ChannelComposerCopy.STALE_IN_FLIGHT_MS - 1
+        rig.controller.drain()
+        assertEquals("a fresh in-flight attempt is not duplicated", 1, rig.transmitted.size)
+        rig.now += 1
+        rig.controller.drain()
+        assertEquals(2, rig.transmitted.size)
+        assertEquals("k1", rig.transmitted[1].idempotencyKey)
+        assertEquals(2, rig.outbox.peek("k1")!!.attempts)
+    }
+
+    @Test
+    fun exhaustedEntryRendersFailedAndStopsAutoRetrying() {
+        // P2: after MAX_SEND_ATTEMPTS unacked attempts the entry is
+        // FAILED (visible) — not an eternal "Sending…" — and the
+        // automatic retry path leaves it alone.
+        val rig = ClockRig()
+        rig.controller.submit("ch", "a", online = true) // attempt 1
+        repeat(ChannelComposerCopy.MAX_SEND_ATTEMPTS - 1) { rig.controller.retryUnacked() }
+        assertEquals(ChannelComposerCopy.MAX_SEND_ATTEMPTS, rig.outbox.peek("k1")!!.attempts)
+        assertEquals(OreMessageDelivery.Sending, rig.controller.deliveryOf("k1"))
+        val sentBefore = rig.transmitted.size
+        rig.controller.retryUnacked()
+        assertEquals("exhausted entries are not auto-retried", sentBefore, rig.transmitted.size)
+        rig.controller.onDisconnected()
+        assertEquals(OreMessageDelivery.Failed, rig.controller.deliveryOf("k1"))
+    }
+
+    @Test
+    fun exhaustedStaleInFlightEntryRendersFailedEvenWithoutADisconnect() {
+        // P2 zombie-socket shape: the socket died silently — no
+        // disconnect ever arrives — yet the row must stop claiming
+        // "Sending…" once the budget is exhausted and long stale.
+        val rig = ClockRig()
+        rig.controller.submit("ch", "a", online = true)
+        repeat(ChannelComposerCopy.MAX_SEND_ATTEMPTS - 1) { rig.controller.retryUnacked() }
+        assertEquals(OreMessageDelivery.Sending, rig.controller.deliveryOf("k1"))
+        rig.now += ChannelComposerCopy.FAILED_IN_FLIGHT_MS
+        assertEquals(OreMessageDelivery.Failed, rig.controller.deliveryOf("k1"))
+    }
+
+    @Test
+    fun manualRetryOfAFailedEntryResetsItsBudgetAndResends() {
+        val rig = ClockRig()
+        rig.controller.submit("ch", "a", online = true)
+        repeat(ChannelComposerCopy.MAX_SEND_ATTEMPTS - 1) { rig.controller.retryUnacked() }
+        rig.controller.onDisconnected()
+        assertEquals(OreMessageDelivery.Failed, rig.controller.deliveryOf("k1"))
+        rig.controller.retryEntry("k1")
+        assertEquals(OreMessageDelivery.Sending, rig.controller.deliveryOf("k1"))
+        assertEquals(1, rig.outbox.peek("k1")!!.attempts)
+        assertEquals("k1", rig.transmitted.last().idempotencyKey)
+        rig.controller.handleAck("k1")
+        assertEquals(0, rig.outbox.size)
+    }
+
     @Test
     fun ackOfOneKeyLeavesTheOtherInFlight() {
         val rig = Rig()

@@ -241,6 +241,13 @@ class KingdomSession(
             KingdomInbound.Connected -> {
                 execute(realtime.onConnected())
                 sendController.drain()
+                // P2: entries left marked in-flight by a socket that
+                // died WITHOUT a Disconnected ever reaching this layer
+                // (the swallowed-failure path) are invisible to
+                // drain(), which skips in-flight keys. retryUnacked
+                // is the recovery written for exactly that state —
+                // before this wiring it had no caller here.
+                sendController.retryUnacked()
             }
             KingdomInbound.Disconnected -> {
                 realtime.onDisconnected()
@@ -412,6 +419,12 @@ class KingdomSession(
         if (pending != null) execute(listOf(pending)) else {
             fetchHistory(HistoryPageRequest(channelId, null), planDriven = true)
         }
+    }
+
+    /** Manual retry of one FAILED outbox entry (the failed row's tap in the channel view). */
+    fun retryOutboxEntry(idempotencyKey: String) {
+        sendController.retryEntry(idempotencyKey)
+        bump()
     }
 
     fun loadOlder(channelId: String) {
