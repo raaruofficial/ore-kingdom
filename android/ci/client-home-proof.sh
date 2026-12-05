@@ -134,6 +134,13 @@ if [ "$EXPECT_FACE" = "client" ]; then
   sleep 4
   dump_ui 05-profile
   shot 05-profile
+  if ! grep -q "Forum" "$EVIDENCE/05-profile.xml"; then
+    note "Forum not in the first Profile dump; scrolling the nav row and re-dumping"
+    adb shell input swipe 900 330 300 330 300
+    sleep 2
+    dump_ui 05-profile
+    shot 05-profile
+  fi
   grep -q "Forum" "$EVIDENCE/05-profile.xml" \
     && ok "Profile nav carries the 'Forum' door (forum reachable as a destination)" \
     || fail "Profile nav has no 'Forum' door"

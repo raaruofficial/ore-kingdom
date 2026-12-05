@@ -3,6 +3,8 @@ package com.raaru.orekingdom.kingdom
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -159,8 +161,8 @@ fun KingdomRoot(session: KingdomSession) {
             KingdomRoutes.PROFILE -> KingdomSecondaryScaffold(
                 title = "Profile",
                 onBack = { route = KingdomRoutes.SHELL },
-                nav = secondaryNav(entitlements?.capabilities?.modLoft == true) { route = it } +
-                    ("Forum" to { openForum() }),
+                nav = listOf("Forum" to { openForum() }) +
+                    secondaryNav(entitlements?.capabilities?.modLoft == true) { route = it },
             ) {
                 val uid = profileUserId
                 if (uid == null) {
@@ -333,6 +335,7 @@ fun KingdomSecondaryScaffold(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = OreTheme.space.md, vertical = OreTheme.space.xs),
                     horizontalArrangement = Arrangement.spacedBy(OreTheme.space.sm),
                 ) {
