@@ -8,24 +8,29 @@
 // Identity: production shape is a SIWS session (auth.mjs — the host
 // wrapper's verification, mirrored; B-6 discipline preserved). The
 // KINGDOM_DEV_HOOKS=1 stub identity remains for local rigs only and
-// is hard-off in any default boot. State is in-memory seeded;
-// nothing is deployed anywhere by this file. No payment / signing /
-// money shape of any kind (CONTRACT.md §8). Zero dependencies:
-// node:http + a hand-rolled RFC 6455 server, mirroring the client's
-// hand-rolled WsClient.
+// is hard-off in any default boot. State: seeded in memory, and —
+// when KINGDOM_STATE_FILE names a path (P1, 2026-12-04) — durable
+// across restarts via store.mjs (atomic JSON write-rename; the seed
+// is a first-boot bootstrap only, never written over existing
+// state). No payment / signing / money shape of any kind
+// (CONTRACT.md §8). Zero dependencies: node:http + a hand-rolled
+// RFC 6455 server, mirroring the client's hand-rolled WsClient.
 //
 // Config (environment): KINGDOM_PORT (default 8799),
 // KINGDOM_HOST (default 0.0.0.0 — the Android emulator reaches the
-// host at 10.0.2.2, which is the client's default KINGDOM_API_URL).
+// host at 10.0.2.2, which is the client's default KINGDOM_API_URL),
+// KINGDOM_STATE_FILE (unset = in-memory only, the local-rig shape).
 
 import http from "node:http";
 import crypto from "node:crypto";
 import { computeSpotlightState } from "./spotlight.mjs";
 import { verifySiwsProof, decodeBearerProof, createSessionStore, SESSION_ACTION } from "./auth.mjs";
+import { createFileStore, STATE_FORMAT_VERSION } from "./store.mjs";
 
 const SEARCH_RESULT_CAP = 50;
 const PORT = Number(process.env.KINGDOM_PORT ?? 8799);
 const HOST = process.env.KINGDOM_HOST ?? "0.0.0.0";
+const STATE_FILE = process.env.KINGDOM_STATE_FILE ?? null;
 // Dev surface (stub identity + /api/dev/* hooks) exists ONLY under an
 // explicit KINGDOM_DEV_HOOKS=1 — the local test rigs set it; a default
 // boot has neither (Phase 3 audit B-1/B-2, fail closed).
@@ -202,6 +207,7 @@ function userForWallet(wallet) {
   };
   users.set(id, user);
   presence.set(id, { state: "offline", activity: null, invisible: false });
+  persist();
   return user;
 }
 
@@ -225,6 +231,7 @@ function productionCaller(req) {
   const session = sessions.establish(verified, user.id);
   if (!session) return null; // a spent proof minting a second session: replay
   req.kingdomSession = session;
+  persist(); // a session was established (or swept): make it durable
   return user;
 }
 
@@ -359,6 +366,11 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
   const user = callerOf(req);
   if (!user) return json(res, 401, { error: "unauthorized" });
+  // Every POST route in this surface is a mutation (reports,
+  // appeals, mod actions, suggestion dismissal, dev hooks). Persist
+  // once, when the response has finished and the mutation is
+  // complete — one hook instead of a call at every return point.
+  if (req.method === "POST") res.on("finish", () => persist());
   try {
     if (req.method === "GET" && path === "/api/entitlements") return json(res, 200, entitlementsFor(user));
     if (req.method === "GET" && path === "/api/channels") return json(res, 200, { channels: readableChannels(user) });
@@ -824,6 +836,7 @@ function handleClientFrame(sock, text) {
       // (CONTRACT §4). A fresh message has no reactions, so the
       // serialization is viewer-independent here.
       broadcast(channelId, frame("message", { message: messageShape(m, user) }, channelId));
+      persist();
       break;
     }
     case "edit": {
@@ -833,6 +846,7 @@ function handleClientFrame(sock, text) {
       m.body = String(payload.body ?? m.body);
       m.edited_at = nowIso();
       sendToChannel(channelId, (viewer) => frame("message.update", { message: messageShape(m, viewer) }, channelId));
+      persist();
       break;
     }
     case "delete": {
@@ -841,6 +855,7 @@ function handleClientFrame(sock, text) {
       if (!m.deleted_at) {
         tombstone(m);
         broadcast(channelId, frame("message.delete", { channel_id: channelId, message_id: m.id, seq: m.seq }, channelId));
+        persist();
       }
       break;
     }
@@ -855,6 +870,7 @@ function handleClientFrame(sock, text) {
       broadcast(channelId, frame("reaction", {
         message_id: m.id, emoji: payload.emoji, count: actors.size, actor_ids: [...actors],
       }, channelId));
+      persist();
       break;
     }
     case "typing": {
@@ -868,6 +884,7 @@ function handleClientFrame(sock, text) {
       p.invisible = !!payload.invisible;
       presence.set(user.id, p);
       broadcast(null, frame("presence", { presence: presenceShape(user.id) }));
+      persist();
       break;
     }
     default:
@@ -914,6 +931,7 @@ server.on("upgrade", (req, socket, head) => {
     p.state = "online";
     presence.set(user.id, p);
     broadcast(null, frame("presence", { presence: presenceShape(user.id) }));
+    persist();
   }
   const parser = new FrameParser(
     (text) => handleClientFrame(sock, text),
@@ -929,6 +947,7 @@ server.on("upgrade", (req, socket, head) => {
         pp.state = "offline";
         presence.set(user.id, pp);
         broadcast(null, frame("presence", { presence: presenceShape(user.id) }));
+        persist();
       }
     }
   };
@@ -942,6 +961,126 @@ server.on("upgrade", (req, socket, head) => {
   if (head && head.length) parser.push(head);
 });
 
+/* ============================ persistence (P1) =========================== */
+// Durable state behind the seams: sessions via auth.mjs's
+// snapshot/restore pair; the community state (users, messages,
+// presence, sanctions, mod queue/log, spotlight wins, suggestions,
+// counters, WS idempotency) via the serialize/restore pair below.
+// Active only when KINGDOM_STATE_FILE is set (production unit);
+// unset keeps the historical in-memory local-rig shape.
+//
+// Save discipline: persist() is called after every mutation —
+// session establishment (productionCaller), wallet provisioning
+// (userForWallet), every mutating WS frame case, presence flips on
+// connect/disconnect, and (via one response-finish hook) every POST
+// route. lastSendAt is deliberately NOT persisted: slowmode timing
+// is an ephemeral rate limit, and a restart forgiving it is safe.
+
+const fileStore = STATE_FILE ? createFileStore(STATE_FILE) : null;
+
+function serializeMessageRecord(m) {
+  return {
+    ...m,
+    reactions: [...m.reactions.entries()].map(([emoji, actors]) => [emoji, [...actors]]),
+  };
+}
+function deserializeMessageRecord(raw) {
+  return {
+    ...raw,
+    reactions: new Map((raw.reactions ?? []).map(([emoji, actors]) => [emoji, new Set(actors)])),
+  };
+}
+function serializeSnapshot(snap) {
+  if (!snap) return snap;
+  return { ...snap, context: (snap.context ?? []).map(serializeMessageRecord) };
+}
+function deserializeSnapshot(raw) {
+  if (!raw) return raw;
+  return { ...raw, context: (raw.context ?? []).map(deserializeMessageRecord) };
+}
+
+function serializeState() {
+  return {
+    version: STATE_FORMAT_VERSION,
+    saved_at: nowIso(),
+    sessions: sessions.snapshot(),
+    community: {
+      users: [...users.values()].map((u) => ({ ...u })),
+      messages: messages.map(serializeMessageRecord),
+      msg_counter: msgCounter,
+      seq_by_channel: [...seqByChannel.entries()],
+      threads: threads.map((t) => ({ ...t })),
+      presence: [...presence.entries()].map(([id, p]) => [id, { ...p }]),
+      sanctions: sanctions.map((s) => ({ ...s, appeal: { ...s.appeal } })),
+      report_counter: reportCounter,
+      sanction_counter: sanctionCounter,
+      mod_queue: modQueue.map((item) => ({ ...item, snapshot: serializeSnapshot(item.snapshot) })),
+      mod_log: modLog.map((e) => ({ ...e })),
+      spotlight_wins: spotlightWins.map((w) => ({ ...w })),
+      suggestions: suggestions.map((s) => ({ ...s })),
+      idempotency: [...idempotency.entries()].map(([k, v]) => [k, { ...v }]),
+    },
+  };
+}
+
+function restoreState(doc) {
+  const c = doc.community;
+  users.clear();
+  for (const u of c.users) users.set(u.id, u);
+  messages.length = 0;
+  for (const raw of c.messages) messages.push(deserializeMessageRecord(raw));
+  msgCounter = c.msg_counter;
+  seqByChannel = new Map(c.seq_by_channel);
+  threads.length = 0;
+  threads.push(...c.threads);
+  presence.clear();
+  for (const [id, p] of c.presence) presence.set(id, p);
+  sanctions.length = 0;
+  sanctions.push(...c.sanctions);
+  reportCounter = c.report_counter;
+  sanctionCounter = c.sanction_counter;
+  modQueue.length = 0;
+  for (const item of c.mod_queue) modQueue.push({ ...item, snapshot: deserializeSnapshot(item.snapshot) });
+  modLog.length = 0;
+  modLog.push(...c.mod_log);
+  spotlightWins.length = 0;
+  spotlightWins.push(...c.spotlight_wins);
+  suggestions.length = 0;
+  suggestions.push(...c.suggestions);
+  idempotency.clear();
+  for (const [k, v] of c.idempotency) idempotency.set(k, v);
+  sessions.restore(doc.sessions);
+}
+
+// Save the full state now. A failed save is logged, never thrown
+// into a request/frame handler: durability degrades loudly in the
+// log instead of taking the service down mid-conversation. (Boot is
+// the opposite posture — see below.)
+function persist() {
+  if (!fileStore) return;
+  try {
+    fileStore.save(serializeState());
+  } catch (err) {
+    console.error("kingdom state save failed:", err);
+  }
+}
+
+// Boot: an existing store REPLACES the seed wholesale (the seed is
+// a first-boot bootstrap, never layered over real state). A store
+// that exists but cannot be read or parsed fails the boot loudly —
+// reseeding over a real community in silence is the one outcome
+// this design refuses.
+if (fileStore) {
+  const doc = fileStore.load();
+  if (doc) {
+    restoreState(doc);
+    console.log(`kingdom state restored from ${STATE_FILE} (saved_at ${doc.saved_at})`);
+  } else {
+    persist();
+    console.log(`kingdom state seeded on first boot -> ${STATE_FILE}`);
+  }
+}
+
 server.listen(PORT, HOST, () => {
-  console.log(`kingdom backend listening on ${HOST}:${PORT} (ws at /ws; identity: ${DEV_HOOKS ? "DEV STUB (KINGDOM_DEV_HOOKS=1)" : "SIWS session"})`);
+  console.log(`kingdom backend listening on ${HOST}:${PORT} (ws at /ws; identity: ${DEV_HOOKS ? "DEV STUB (KINGDOM_DEV_HOOKS=1)" : "SIWS session"}; state: ${STATE_FILE ?? "in-memory"})`);
 });

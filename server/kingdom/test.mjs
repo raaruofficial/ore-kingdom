@@ -5,7 +5,9 @@
 // Run: node test.mjs   (exit 0 = all pass)
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, existsSync, readdirSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import { PIN_SLOT_COUNT, PIN_AUCTION_FLOOR_CENTS, PIN_WINDOW_MS, scheduleWin, computeSpotlightState } from "./spotlight.mjs";
 import net from "node:net";
 import crypto from "node:crypto";
@@ -1401,7 +1403,16 @@ c55Sock.close(); c55Other.close();
       env,
       stdio: ["ignore", "pipe", "inherit"],
     });
-    await new Promise((resolve) => srv.stdout.once("data", resolve));
+    // Stateful boots log a state line BEFORE the listen line, so
+    // first-chunk resolution (bootBare's pattern) races the bind:
+    // wait until the listen line itself has been printed.
+    await new Promise((resolve) => {
+      let buf = "";
+      srv.stdout.on("data", (chunk) => {
+        buf += chunk;
+        if (buf.includes("listening")) resolve();
+      });
+    });
     return srv;
   }
   const bare = await bootBare(18801);
@@ -1644,6 +1655,174 @@ c55Sock.close(); c55Other.close();
   const sMod = await authGet("/api/mod/queue", strangerProof.token, strangerAddress);
   ok(sMod.status === 403, "AUTH: the provisioned free identity is refused the mod queue (403)");
   authSrv.kill();
+
+  // 23 — Persistence (P1, 2026-12-04): with KINGDOM_STATE_FILE set,
+  // community state + sessions are durable across restarts. The seed
+  // is a first-boot bootstrap ONLY: a restart restores the stored
+  // state exactly and never reseeds over it. An existing but
+  // unreadable store fails the boot — never a silent reseed.
+  const stateDir = mkdtempSync(join(os.tmpdir(), "kingdom-state-"));
+  const stateFile = join(stateDir, "state.json");
+  async function bootWithState(port, file, { dev = false } = {}) {
+    const env = {
+      ...process.env, KINGDOM_PORT: String(port), KINGDOM_HOST: "127.0.0.1",
+      KINGDOM_STATE_FILE: file,
+    };
+    if (dev) env.KINGDOM_DEV_HOOKS = "1"; else delete env.KINGDOM_DEV_HOOKS;
+    const srv = spawn("node", ["server.mjs"], {
+      cwd: new URL(".", import.meta.url).pathname,
+      env,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    // Stateful boots log a state line BEFORE the listen line, so
+    // first-chunk resolution races the bind: wait for "listening".
+    await new Promise((resolve) => {
+      let buf = "";
+      srv.stdout.on("data", (chunk) => {
+        buf += chunk;
+        if (buf.includes("listening")) resolve();
+      });
+    });
+    return srv;
+  }
+  async function killAndWait(srv) {
+    srv.kill();
+    await new Promise((resolve) => srv.once("exit", resolve));
+  }
+  class StateWs extends WsTest {
+    async connectTo(port, user) {
+      const key = crypto.randomBytes(16).toString("base64");
+      this.socket = net.connect(port, "127.0.0.1");
+      await new Promise((resolve, reject) => {
+        this.socket.once("connect", resolve);
+        this.socket.once("error", reject);
+      });
+      this.buf = Buffer.alloc(0);
+      this.handshook = false;
+      this.socket.on("data", (chunk) => {
+        this.buf = Buffer.concat([this.buf, chunk]);
+        if (!this.handshook) {
+          const idx = this.buf.indexOf("\r\n\r\n");
+          if (idx === -1) return;
+          const head = this.buf.subarray(0, idx).toString();
+          if (!head.includes("101")) throw new Error("handshake failed: " + head);
+          this.handshook = true;
+          this.buf = this.buf.subarray(idx + 4);
+          this.onReady?.();
+        }
+        this.drain();
+      });
+      await new Promise((resolve) => {
+        this.onReady = resolve;
+        const crlf = String.fromCharCode(13, 10);
+        this.socket.write(
+          `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer <redacted>` + crlf + crlf,
+        );
+      });
+      return this;
+    }
+  }
+  const P_PORT = 18805;
+  const PBASE = `http://127.0.0.1:${P_PORT}`;
+  async function pget(path, user = "u_host") {
+    const r = await fetch(PBASE + path, { headers: asUser(user) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+  async function ppost(path, obj, user = "u_host") {
+    const r = await fetch(PBASE + path, { method: "POST", headers: asUser(user), body: JSON.stringify(obj) });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+  // Boot A (dev shape): first boot seeds AND persists the seed.
+  ok(!existsSync(stateFile), "P1: no state file exists before the first stateful boot");
+  const pA = await bootWithState(P_PORT, stateFile, { dev: true });
+  ok(existsSync(stateFile), "P1: first boot writes the seeded state file (bootstrap persisted)");
+  const pWs = await new StateWs().connectTo(P_PORT, "u_host");
+  pWs.send({ type: "subscribe", payload: { channel_ids: ["ch_general"] } });
+  await pWs.waitFor((f) => f.type === "presence", "p1 subscribed");
+  pWs.send({ type: "send", id: "c_p1_1", channel_id: "ch_general", payload: { body: "persist-marker-1" } });
+  const pAck = await pWs.waitFor((f) => f.type === "ack" && f.payload.for_id === "c_p1_1", "p1 ack");
+  pWs.send({ type: "react", channel_id: "ch_general", payload: { message_id: pAck.payload.message_id, emoji: "🔥", op: "add" } });
+  await pWs.waitFor((f) => f.type === "reaction" && f.payload.message_id === pAck.payload.message_id, "p1 reaction");
+  const pDismiss = await ppost("/api/modules/nightshift/suggestions", { suggestion_id: "sug_1" }, "u_op");
+  ok(pDismiss.status === 200, "P1: suggestion dismissal succeeds pre-restart (a persisted mutation)");
+  const pHistA = await pget("/api/history?channel_id=ch_general&limit=200");
+  const pMembersA = await pget("/api/members");
+  const pNightA = await pget("/api/modules/nightshift");
+  ok(pHistA.body.messages.some((m) => m.body === "persist-marker-1"),
+    "P1: the marker message is in history before the restart");
+  ok(!pNightA.body.suggestions.some((s) => s.id === "sug_1"),
+    "P1: the dismissed suggestion is gone before the restart");
+  pWs.close();
+  await killAndWait(pA);
+  ok(!readdirSync(stateDir).some((f) => f.endsWith(".tmp")),
+    "P1: atomic write-rename leaves no temp file behind");
+  // Boot B (same file): state restores EXACTLY; no reseed.
+  const pB = await bootWithState(P_PORT, stateFile, { dev: true });
+  const pHistB = await pget("/api/history?channel_id=ch_general&limit=200");
+  ok(JSON.stringify(pHistB.body) === JSON.stringify(pHistA.body),
+    "P1: history after restart is byte-identical to history before it (messages, seqs, reactions)");
+  const pMarker = pHistB.body.messages.find((m) => m.body === "persist-marker-1");
+  ok(!!pMarker && pMarker.id === pAck.payload.message_id && pMarker.seq === pAck.payload.seq,
+    "P1: the marker message keeps its id and seq across the restart");
+  ok(!!pMarker && pMarker.reactions.some((r) => r.emoji === "🔥" && r.count === 1),
+    "P1: reactions survive the restart");
+  ok(pHistB.body.messages.filter((m) => m.body.startsWith("Morning. Round window opens soon")).length === 1,
+    "P1: the seed is NOT re-applied over existing state (no duplicated seed messages)");
+  const pMembersB = await pget("/api/members");
+  ok(JSON.stringify(pMembersB.body) === JSON.stringify(pMembersA.body),
+    "P1: the member directory is identical across the restart");
+  const pNightB = await pget("/api/modules/nightshift");
+  ok(!pNightB.body.suggestions.some((s) => s.id === "sug_1"),
+    "P1: the suggestion dismissal survives the restart");
+  await killAndWait(pB);
+  // Sessions (production shape): a live session resumes after a
+  // restart (restored, not re-minted — a proof mints at most once),
+  // and a superseded proof stays spent across restarts.
+  const sessFile = join(stateDir, "sessions.json");
+  const S_PORT = 18807;
+  const SBASE = `http://127.0.0.1:${S_PORT}`;
+  async function sget(path, token, wallet) {
+    const headers = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (wallet) headers["x-kingdom-wallet"] = wallet;
+    const r = await fetch(SBASE + path, { headers });
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+  const pC = await bootWithState(S_PORT, sessFile);
+  const proof1 = makeProof(fixtureKey, fixtureRaw, fixture.address);
+  const cMe1 = await sget("/api/me", proof1.token, fixture.address);
+  ok(cMe1.status === 200 && cMe1.body.user_id === "u_sess", "P1: session establishes on the stateful production boot");
+  await killAndWait(pC);
+  const pD = await bootWithState(S_PORT, sessFile);
+  const dMe1 = await sget("/api/me", proof1.token, fixture.address);
+  ok(dMe1.status === 200 && dMe1.body.user_id === "u_sess",
+    "P1: the SAME proof resumes its restored session after restart (no re-mint, no refusal)");
+  const proof2 = makeProof(fixtureKey, fixtureRaw, fixture.address);
+  const dMe2 = await sget("/api/me", proof2.token, fixture.address);
+  ok(dMe2.status === 200, "P1: a fresher proof supersedes on the restored store");
+  await killAndWait(pD);
+  const pE = await bootWithState(S_PORT, sessFile);
+  const eOld = await sget("/api/me", proof1.token, fixture.address);
+  ok(eOld.status === 401, "P1: the superseded proof stays spent across a restart (consumed ledger persisted)");
+  const eLive = await sget("/api/me", proof2.token, fixture.address);
+  ok(eLive.status === 200 && eLive.body.user_id === "u_sess",
+    "P1: the live session still resumes after the second restart");
+  await killAndWait(pE);
+  // Corrupt store: the boot must fail, never reseed in silence.
+  const corruptFile = join(stateDir, "corrupt.json");
+  writeFileSync(corruptFile, "{ this is not json");
+  const corruptBoot = spawn("node", ["server.mjs"], {
+    cwd: new URL(".", import.meta.url).pathname,
+    env: { ...process.env, KINGDOM_PORT: "18809", KINGDOM_HOST: "127.0.0.1", KINGDOM_STATE_FILE: corruptFile },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const corruptExit = await new Promise((resolve) => {
+    corruptBoot.once("exit", (code) => resolve(code));
+    setTimeout(() => { corruptBoot.kill(); resolve("timeout"); }, 5000);
+  });
+  ok(corruptExit !== 0 && corruptExit !== "timeout",
+    "P1: an unreadable existing store fails the boot (exit != 0) instead of reseeding over it");
 
 
   // B-3: a deleted message's body is never served again — the

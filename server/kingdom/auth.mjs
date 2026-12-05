@@ -34,9 +34,10 @@
 //
 // SESSION LAYER / PERSISTENCE SEAM: createSessionStore() is the whole
 // session layer behind a narrow interface (establish / retire /
-// sweep). State is in-memory today by design (persistence is a
-// follow-on); a durable store can replace the Maps behind this
-// interface without touching proof verification or any caller.
+// sweep). The Maps behind the interface are the state; snapshot() /
+// restore() (P1, 2026-12-04) are the durability pair — a file store
+// (store.mjs) carries the snapshot across restarts without touching
+// proof verification or any caller.
 
 import crypto from "node:crypto";
 
@@ -258,6 +259,34 @@ export function createSessionStore() {
       return session;
     },
     sweep,
+    // Durability pair (P1). snapshot() is plain JSON data: the live
+    // sessions and the consumed-proof ledger. The byProof / byWallet
+    // indexes are NOT stored — they are pure functions of the live
+    // session set and restore() rebuilds them. Sessions already past
+    // their expiry at restore time are dropped (and their proofs
+    // land in the consumed ledger, exactly as a sweep would have
+    // done): a restart must never resurrect an expired credential.
+    snapshot() {
+      return {
+        sessions: [...sessions.values()].map((s) => ({ ...s })),
+        consumed: [...consumed.entries()].map(([proofHash, retainUntilMs]) => ({ proofHash, retainUntilMs })),
+      };
+    },
+    restore(data, now = Date.now()) {
+      if (!data) return;
+      sessions.clear(); byProof.clear(); byWallet.clear(); consumed.clear();
+      for (const entry of data.consumed ?? []) consumed.set(entry.proofHash, entry.retainUntilMs);
+      for (const s of data.sessions ?? []) {
+        if (now >= s.expiresAtMs) {
+          consumed.set(s.proofHash, s.expiresAtMs + SIWS_FRESHNESS_MS);
+          continue;
+        }
+        sessions.set(s.id, s);
+        byProof.set(s.proofHash, s.id);
+        byWallet.set(s.wallet, s.id);
+      }
+      sweep(now);
+    },
     // Test/inspection surface.
     liveCount() { return sessions.size; },
     consumedCount() { return consumed.size; },

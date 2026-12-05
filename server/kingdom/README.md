@@ -48,10 +48,16 @@ session auth included (below), hosting/deployment is separate.
 
 ## Hard limits (by design)
 
-- **Nothing persists yet.** In-memory seeded state; sessions live
-  behind the `createSessionStore()` interface in `auth.mjs`, the
-  seam a durable store lands behind without reworking auth.
-  Nothing is deployed anywhere by this code.
+- **Persistence is opt-in by environment (P1, 2026-12-04).** With
+  `KINGDOM_STATE_FILE` set (the production unit sets it), all state
+  — sessions (behind the `createSessionStore()` snapshot/restore
+  pair in `auth.mjs`) and the community state in `server.mjs`
+  (users, messages, presence, sanctions, mod queue/log, spotlight,
+  suggestions) — is durable across restarts via `store.mjs`
+  (single JSON file, atomic write-rename). The seed is a first-boot
+  bootstrap only; an existing-but-unreadable store fails the boot
+  rather than reseeding over real state. Unset, the backend keeps
+  the in-memory local-rig shape. Pinned by test.mjs section 23.
 - **No money surface:** no payment, purchase, bid, tip, gift, or
   signing shape exists (CONTRACT §8). Pass state changes happen
   only through the local test hooks below.
