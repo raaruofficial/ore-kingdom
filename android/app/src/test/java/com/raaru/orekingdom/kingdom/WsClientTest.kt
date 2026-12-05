@@ -84,7 +84,7 @@ class WsClientTest {
                     MessageDigest.getInstance("SHA-1")
                         .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.US_ASCII)),
                 )
-                val crlf = String.fromCharCode(13, 10)
+                val crlf = "\r\n"
                 out.write(
                     ("HTTP/1.1 101 Switching Protocols" + crlf +
                         "Upgrade: websocket" + crlf +
